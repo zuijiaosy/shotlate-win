@@ -73,14 +73,18 @@ jobs:
         if: matrix.arch == 'x64'
         run: target\${{ matrix.target }}\release\shotlate.exe --check all target\check
       - name: WinSparkle
-        shell: bash
+        shell: pwsh
         run: |
-          curl -fsSL --retry 4 --retry-max-time 180 -o ws.zip "https://github.com/vslavik/winsparkle/releases/download/v${WINSPARKLE_VERSION}/WinSparkle-${WINSPARKLE_VERSION}.zip"
-          unzip -q ws.zip -d ws
-          mkdir -p dist/${{ matrix.arch }}
-          cp "$(find ws -path '*${{ matrix.winsparkle }}/Release/WinSparkle.dll' | head -1)" dist/${{ matrix.arch }}/
-          cp target/${{ matrix.target }}/release/shotlate.exe dist/${{ matrix.arch }}/Shotlate.exe
-          ls -la dist/${{ matrix.arch }}
+          $v = $env:WINSPARKLE_VERSION
+          curl.exe -fsSL --retry 4 --retry-max-time 180 -o ws.zip "https://github.com/vslavik/winsparkle/releases/download/v$v/WinSparkle-$v.zip"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Expand-Archive -LiteralPath ws.zip -DestinationPath ws
+          $dll = Get-Item -LiteralPath "ws/WinSparkle-$v/${{ matrix.winsparkle }}/Release/WinSparkle.dll" -ErrorAction Stop
+          $out = "dist/${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item -LiteralPath $dll.FullName -Destination $out
+          Copy-Item -LiteralPath "target/${{ matrix.target }}/release/shotlate.exe" -Destination "$out/Shotlate.exe"
+          Get-ChildItem -LiteralPath $out
       - name: Installer
         shell: pwsh
         run: |
