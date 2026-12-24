@@ -35,6 +35,10 @@ const WM_APP_TRAY: u32 = WM_APP + 2;
 const WM_APP_SHOW_SETTINGS: u32 = WM_APP + 3;
 const HOTKEY_CAPTURE: i32 = 1;
 const HOTKEY_TOGGLE_PINS: i32 = 2;
+const HOTKEY_PIN_CLIPBOARD: i32 = 3;
+const HOTKEY_SCAN: i32 = 4;
+const TIMER_DELAY: usize = 8;
+const TIMER_SCAN: usize = 9;
 
 const MENU_CAPTURE: usize = 1;
 const MENU_TOGGLE_PINS: usize = 2;
@@ -43,16 +47,24 @@ const MENU_SETTINGS: usize = 4;
 const MENU_MODELS: usize = 5;
 const MENU_UPDATES: usize = 6;
 const MENU_QUIT: usize = 7;
+const MENU_PIN_CLIPBOARD: usize = 8;
+const MENU_SCAN: usize = 9;
+const MENU_CANCEL_DELAY: usize = 10;
+const MENU_DELAY: usize = 100;
 
 struct State {
     hwnd: HWND,
     taskbar_created: u32,
     capture_ok: bool,
     toggle_ok: bool,
+    pin_ok: bool,
+    scan_ok: bool,
+    deadline: Option<Instant>,
+    countdown: u64,
 }
 
 thread_local! {
-    static STATE: RefCell<State> = const { RefCell::new(State { hwnd: HWND(std::ptr::null_mut()), taskbar_created: 0, capture_ok: true, toggle_ok: true }) };
+    static STATE: RefCell<State> = const { RefCell::new(State { hwnd: HWND(std::ptr::null_mut()), taskbar_created: 0, capture_ok: true, toggle_ok: true, pin_ok: true, scan_ok: true, deadline: None, countdown: 0 }) };
 }
 
 // MARK: OCR engine and models
@@ -217,12 +229,17 @@ fn register_one(hwnd: HWND, id: i32, shortcut: Option<&Shortcut>) -> bool {
 pub fn register_hotkeys() {
     let hwnd = util::app_window();
     let s = settings::get();
+    pause_hotkeys();
     let capture_ok = register_one(hwnd, HOTKEY_CAPTURE, Some(&s.capture_shortcut));
+    let pin_ok = register_one(hwnd, HOTKEY_PIN_CLIPBOARD, s.pin_clipboard_shortcut.as_ref());
+    let scan_ok = register_one(hwnd, HOTKEY_SCAN, s.scan_shortcut.as_ref());
     let toggle_ok = register_one(hwnd, HOTKEY_TOGGLE_PINS, s.toggle_pins_shortcut.as_ref());
     STATE.with(|st| {
         if let Ok(mut st) = st.try_borrow_mut() {
             st.capture_ok = capture_ok;
             st.toggle_ok = toggle_ok;
+            st.pin_ok = pin_ok;
+            st.scan_ok = scan_ok;
         }
     });
 }
@@ -233,11 +250,13 @@ pub fn pause_hotkeys() {
     unsafe {
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_CAPTURE);
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_TOGGLE_PINS);
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_PIN_CLIPBOARD);
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_SCAN);
     }
 }
 
-pub fn hotkey_status() -> (bool, bool) {
-    STATE.with(|st| st.try_borrow().map(|s| (s.capture_ok, s.toggle_ok)).unwrap_or((true, true)))
+pub fn hotkey_status() -> (bool, bool, bool, bool) {
+    STATE.with(|st| st.try_borrow().map(|s| (s.capture_ok, s.toggle_ok, s.pin_ok, s.scan_ok)).unwrap_or((true, true, true, true)))
 }
 
 // MARK: Tray
@@ -253,7 +272,14 @@ fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
         hIcon: app_icon(true),
         ..Default::default()
     };
-    let tip = wide(&format!("Shotlate · 截图 {}", settings::get().capture_shortcut.display()));
+    let seconds = STATE.with(|s| s.borrow().countdown);
+    let tip = if super::gif::recording() {
+        wide("Shotlate · 点击停止录制 GIF")
+    } else if seconds > 0 {
+        wide(&format!("Shotlate · {seconds} 秒后截图"))
+    } else {
+        wide(&format!("Shotlate · 截图 {}", settings::get().capture_shortcut.display()))
+    };
     let n = tip.len().min(data.szTip.len() - 1);
     data.szTip[..n].copy_from_slice(&tip[..n]);
     data
@@ -271,6 +297,30 @@ fn app_icon(small: bool) -> HICON {
     }
 }
 
+/// Windows has no text slot beside a tray icon. Draw the countdown or stop symbol in the icon itself.
+fn status_icon() -> Option<HICON> {
+    use crate::kit::{color::Color, geom::Rect};
+    use crate::render::{canvas::Canvas, text::Weight};
+    let seconds = STATE.with(|s| s.borrow().countdown);
+    let recording = super::gif::recording();
+    if seconds == 0 && !recording { return None; }
+    let mut pix = tiny_skia::Pixmap::new(32, 32)?;
+    let mut c = Canvas::new(pix.as_mut(), tiny_skia::Transform::identity());
+    let bounds = Rect::new(0.0, 0.0, 32.0, 32.0);
+    if recording {
+        c.fill_oval(&bounds.inset(1.0, 1.0), Color::rgb(0.91, 0.2, 0.18));
+        c.fill_rounded(&bounds.inset(9.0, 9.0), 2.0, Color::white(1.0));
+    } else {
+        c.fill_rounded(&bounds, 7.0, Color::rgb(0.1, 0.4, 0.8));
+        c.text_centered(&seconds.to_string(), &bounds, 22.0, Weight::Bold, Color::white(1.0));
+    }
+    let mut bgra = Vec::with_capacity(4096);
+    for row in pix.data().chunks_exact(128).rev() {
+        for rgba in row.chunks_exact(4) { bgra.extend([rgba[2], rgba[1], rgba[0], rgba[3]]); }
+    }
+    unsafe { CreateIcon(None, 32, 32, 1, 32, [0u8; 128].as_ptr(), bgra.as_ptr()).ok() }
+}
+
 fn add_tray(hwnd: HWND) {
     let mut data = tray_data(hwnd);
     unsafe {
@@ -278,18 +328,22 @@ fn add_tray(hwnd: HWND) {
         data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
         let _ = Shell_NotifyIconW(NIM_SETVERSION, &data);
     }
+    refresh_tray_tip();
 }
 
 pub fn refresh_tray_tip() {
-    let data = tray_data(util::app_window());
+    let mut data = tray_data(util::app_window());
+    let icon = status_icon();
+    if let Some(icon) = icon { data.hIcon = icon; }
     unsafe {
         let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+        if let Some(icon) = icon { let _ = DestroyIcon(icon); }
     }
 }
 
 fn show_tray_menu(hwnd: HWND) {
     let s = settings::get();
-    let (capture_ok, toggle_ok) = hotkey_status();
+    let (capture_ok, toggle_ok, pin_ok, scan_ok) = hotkey_status();
     let label = |title: &str, shortcut: Option<&Shortcut>, ok: bool| match shortcut {
         Some(sc) if ok => format!("{title}\t{}", sc.display()),
         Some(sc) => format!("{title}（快捷键 {} 已被占用）", sc.display()),
@@ -305,12 +359,25 @@ fn show_tray_menu(hwnd: HWND) {
         let sep = || {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         };
-        add(MENU_CAPTURE, &label("截图", Some(&s.capture_shortcut), capture_ok), true);
-        sep();
-        let has_pins = pin::has_pins();
-        let toggle_title = if pin::is_hiding_all() { "显示全部贴图" } else { "隐藏全部贴图" };
-        add(MENU_TOGGLE_PINS, &label(toggle_title, s.toggle_pins_shortcut.as_ref(), toggle_ok), has_pins);
-        add(MENU_CLOSE_PINS, "关闭全部贴图", has_pins);
+        let action = if super::gif::recording() { "停止录制 GIF" } else { "截图" };
+        add(MENU_CAPTURE, &label(action, Some(&s.capture_shortcut), capture_ok), true);
+        if STATE.with(|s| s.borrow().deadline.is_some()) {
+            add(MENU_CANCEL_DELAY, "取消延时截图", true);
+        } else if let Ok(delay) = CreatePopupMenu() {
+            for seconds in [3, 5, 10] {
+                let text = wide(&format!("{seconds} 秒"));
+                let _ = AppendMenuW(delay, MF_STRING, MENU_DELAY + seconds, PCWSTR(text.as_ptr()));
+            }
+            let _ = AppendMenuW(menu, MF_POPUP, delay.0 as usize, w!("延时截图"));
+        }
+        add(MENU_SCAN, &label("扫描二维码", s.scan_shortcut.as_ref(), scan_ok), true);
+        add(MENU_PIN_CLIPBOARD, &label("从剪贴板贴图", s.pin_clipboard_shortcut.as_ref(), pin_ok), true);
+        if pin::has_pins() {
+            sep();
+            let title = if pin::is_hiding_all() { "显示全部贴图" } else { "隐藏全部贴图" };
+            add(MENU_TOGGLE_PINS, &label(title, s.toggle_pins_shortcut.as_ref(), toggle_ok), true);
+            add(MENU_CLOSE_PINS, "关闭全部贴图", true);
+        }
         sep();
         add(MENU_SETTINGS, "设置…", true);
         if !models_ready() {
@@ -333,6 +400,10 @@ fn show_tray_menu(hwnd: HWND) {
             MENU_CAPTURE => {
                 SetTimer(Some(hwnd), 7, 200, None);
             }
+            MENU_CANCEL_DELAY => cancel_delay(hwnd),
+            103 | 105 | 110 => start_delay(hwnd, (cmd - MENU_DELAY) as u64),
+            MENU_PIN_CLIPBOARD => super::clipboard::pin_images(),
+            MENU_SCAN => { SetTimer(Some(hwnd), TIMER_SCAN, 200, None); }
             MENU_TOGGLE_PINS => pin::toggle_hidden(),
             MENU_CLOSE_PINS => pin::close_all(),
             MENU_SETTINGS => settings_window::show(),
@@ -346,6 +417,47 @@ fn show_tray_menu(hwnd: HWND) {
     }
 }
 
+fn cancel_delay(hwnd: HWND) {
+    let active = STATE.with(|s| {
+        let mut state = s.borrow_mut();
+        state.countdown = 0;
+        state.deadline.take().is_some()
+    });
+    if active {
+        unsafe { let _ = KillTimer(Some(hwnd), TIMER_DELAY); }
+        hud::hide();
+        refresh_tray_tip();
+    }
+}
+
+fn capture(hwnd: HWND) {
+    cancel_delay(hwnd);
+    if super::gif::recording() { return super::gif::stop(); }
+    unsafe { let _ = windows::Win32::Graphics::Dwm::DwmFlush(); }
+    overlay::begin();
+}
+
+fn start_delay(hwnd: HWND, seconds: u64) {
+    if super::gif::recording() || overlay::is_active() || super::scroll::is_active() { return; }
+    cancel_delay(hwnd);
+    STATE.with(|s| s.borrow_mut().deadline = Some(Instant::now() + Duration::from_secs(seconds)));
+    unsafe { SetTimer(Some(hwnd), TIMER_DELAY, 100, None); }
+    tick_delay(hwnd);
+}
+
+fn tick_delay(hwnd: HWND) {
+    let Some(deadline) = STATE.with(|s| s.borrow().deadline) else { return };
+    let remaining = deadline.saturating_duration_since(Instant::now()).as_secs_f64().ceil() as u64;
+    if remaining == 0 {
+        if super::gif::recording() { return cancel_delay(hwnd); }
+        return capture(hwnd);
+    }
+    if STATE.with(|s| std::mem::replace(&mut s.borrow_mut().countdown, remaining)) != remaining {
+        hud::show(&format!("{remaining} 秒后截图"));
+        refresh_tray_tip();
+    }
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let taskbar_created = STATE.with(|s| s.try_borrow().map(|s| s.taskbar_created).unwrap_or(0));
     match msg {
@@ -355,7 +467,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_HOTKEY => {
             match wp.0 as i32 {
-                HOTKEY_CAPTURE => overlay::begin(),
+                HOTKEY_CAPTURE => capture(hwnd),
+                HOTKEY_PIN_CLIPBOARD => super::clipboard::pin_images(),
+                HOTKEY_SCAN => super::scan::start(),
                 HOTKEY_TOGGLE_PINS => pin::toggle_hidden(),
                 _ => {}
             }
@@ -365,7 +479,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             // NOTIFYICON_VERSION_4: the event is in the low word of lParam. A right click sends WM_RBUTTONUP
             // and then WM_CONTEXTMENU (the keyboard only the latter); handling both would open the menu twice.
             match util::loword(lp.0 as usize) as u32 {
-                WM_LBUTTONUP => overlay::begin(),
+                WM_LBUTTONUP => capture(hwnd),
                 WM_CONTEXTMENU => show_tray_menu(hwnd),
                 _ => {}
             }
@@ -379,7 +493,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             unsafe {
                 let _ = KillTimer(Some(hwnd), 7);
             }
-            overlay::begin();
+            capture(hwnd);
+            return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == TIMER_DELAY => {
+            tick_delay(hwnd);
+            return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == TIMER_SCAN => {
+            unsafe { let _ = KillTimer(Some(hwnd), TIMER_SCAN); }
+            super::scan::start();
             return LRESULT(0);
         }
         WM_DESTROY => {
@@ -448,6 +571,7 @@ pub fn run() -> i32 {
     }
     overlay::register();
     super::scroll::register();
+    super::gif::register();
     pin::register();
     hud::register();
     settings_window::register();

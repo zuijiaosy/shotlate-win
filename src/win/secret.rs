@@ -49,7 +49,7 @@ fn take(out: CRYPT_INTEGER_BLOB) -> Vec<u8> {
     v
 }
 
-fn protect(data: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn protect(data: &[u8]) -> Option<Vec<u8>> {
     let input = blob(data);
     let mut out = CRYPT_INTEGER_BLOB::default();
     unsafe { CryptProtectData(&input, PCWSTR::null(), None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out).ok()? };

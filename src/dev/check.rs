@@ -18,6 +18,8 @@ fn checks() -> Vec<(&'static str, Check)> {
         ("fonts", fonts),
         ("capture", capture),
         ("export", export),
+        ("gif", gif_roundtrip),
+        ("scan", codes),
         ("settings", settings_roundtrip),
         ("ocr", ocr),
         ("translate-network", translate_network),
@@ -29,6 +31,8 @@ fn checks() -> Vec<(&'static str, Check)> {
 
 pub fn run(name: &str, out: &Path) -> i32 {
     let _ = std::fs::create_dir_all(out);
+    // External services are opt-in: their availability must not gate releases.
+    if name == "web-engines" { return web_engines(); }
     let mut failed = 0;
     let mut ran = 0;
     for (n, check) in checks() {
@@ -87,6 +91,45 @@ fn export(out: &Path) -> Outcome {
     Outcome::Pass
 }
 
+fn gif_roundtrip(out: &Path) -> Outcome {
+    use crate::kit::{gif::Encoder, image::RgbaImage};
+    use std::time::Duration;
+    let mut encoder = Encoder::new(Vec::new());
+    for step in 0..12 {
+        let mut image = RgbaImage::filled(240, 96, [255; 4]);
+        for y in 20..76 {
+            for x in 8 + step * 14..64 + step * 14 {
+                let i = (y * 240 + x) * 4;
+                image.data[i..i + 4].copy_from_slice(&[25, 118, 233, 255]);
+            }
+        }
+        if !matches!(encoder.add(image, Duration::from_millis(step as u64 * 80)), Ok(true)) {
+            return Outcome::Fail("GIF encoder rejected a frame".into());
+        }
+    }
+    let Ok(bytes) = encoder.finish(Duration::from_millis(960)) else { return Outcome::Fail("GIF did not finish".into()) };
+    if let Err(e) = std::fs::write(out.join("motion.gif"), &bytes) { return Outcome::Fail(e.to_string()); }
+    let mut options = gif::DecodeOptions::new();
+    options.set_color_output(gif::ColorOutput::RGBA);
+    let Ok(mut decoder) = options.read_info(&bytes[..]) else { return Outcome::Fail("invalid GIF header".into()) };
+    for index in 0..12 {
+        let Ok(Some(frame)) = decoder.read_next_frame() else { return Outcome::Fail("missing GIF frame".into()) };
+        if frame.delay != 8 || (index > 0 && (frame.width != 70 || frame.height != 56 || frame.transparent != Some(0))) {
+            return Outcome::Fail("incorrect GIF frame timing, transparency or changed region".into());
+        }
+    }
+    if matches!(decoder.read_next_frame(), Ok(None)) { Outcome::Pass } else { Outcome::Fail("unexpected GIF trailer".into()) }
+}
+
+fn codes(_: &Path) -> Outcome {
+    let images = [include_bytes!("../../tests/data/qr.png").as_slice(), include_bytes!("../../tests/data/barcode.png").as_slice()];
+    let images = images.into_iter().filter_map(|png| tiny_skia::Pixmap::decode_png(png).ok()).collect();
+    match crate::kit::codes::scan(images) {
+        Ok(texts) if texts == ["Shotlate screen scan", "SHOTLATE123"] => Outcome::Pass,
+        _ => Outcome::Fail("QR and Code 128 fixtures did not round-trip".into()),
+    }
+}
+
 fn settings_roundtrip(out: &Path) -> Outcome {
     use crate::kit::settings::Settings;
     let mut s = Settings::default();
@@ -122,6 +165,24 @@ fn translate_network(_: &Path) -> Outcome {
     }
 }
 
+fn web_engines() -> i32 {
+    use crate::kit::translator::{self, Item, TranslationConfig, TranslationEngine};
+    let mut failed = false;
+    for engine in TranslationEngine::ALL.into_iter().filter(|e| *e != TranslationEngine::Llm) {
+        let config = TranslationConfig {
+            engine, client_key: String::new(), base_url: String::new(), model: String::new(), api_key: String::new(),
+            target_language: "简体中文".into(), timeout: std::time::Duration::from_secs(15),
+        };
+        let items = [Item { id: 2, text: "Save image".into() }, Item { id: 7, text: "Close this window".into() }];
+        match translator::translate(&items, &config) {
+            Ok(texts) if items.iter().all(|i| texts.get(&i.id).is_some_and(|t| !t.is_empty() && t != &i.text)) => println!("PASS {engine:?}"),
+            Ok(_) => { println!("FAIL {engine:?}: missing translation"); failed = true; }
+            Err(e) => { println!("FAIL {engine:?}: {e}"); failed = true; }
+        }
+    }
+    i32::from(failed)
+}
+
 fn ocr(_: &Path) -> Outcome {
     let dir = PathBuf::from(std::env::var("SHOTLATE_MODELS").unwrap_or_else(|_| crate::app_paths::models_dir().display().to_string()));
     if !crate::ocr::models::is_ready(&dir) {
@@ -152,7 +213,7 @@ mod win_checks {
     use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, RegisterHotKey, UnregisterHotKey, VK_F12};
 
     pub fn all() -> Vec<(&'static str, Check)> {
-        vec![("screen", screen_grab), ("clipboard", clipboard_image), ("dpapi", dpapi), ("hotkey", hotkey)]
+        vec![("screen", screen_grab), ("clipboard", clipboard_image), ("clipboard-decode", clipboard_decode), ("dpapi", dpapi), ("hotkey", hotkey)]
     }
 
     fn screen_grab(out: &Path) -> Outcome {
@@ -181,6 +242,10 @@ mod win_checks {
             ok
         };
         if ok { Outcome::Pass } else { Outcome::Fail("no CF_DIB on the clipboard".into()) }
+    }
+
+    fn clipboard_decode(_: &Path) -> Outcome {
+        if clipboard::check_decoding() { Outcome::Pass } else { Outcome::Fail("WIC clipboard image decode failed".into()) }
     }
 
     fn dpapi(_: &Path) -> Outcome {

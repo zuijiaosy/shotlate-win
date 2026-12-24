@@ -89,12 +89,16 @@ fn models_state() -> Models {
 
 fn load_state() -> SettingsState {
     let s = settings::get();
-    let (capture_ok, toggle_ok) = app::hotkey_status();
+    let (capture_ok, toggle_ok, pin_ok, scan_ok) = app::hotkey_status();
     SettingsState {
         engine: app::translation_config().engine,
         api_key_present: !secret::api_key().is_empty(),
         capture: s.capture_shortcut,
         toggle_pins: s.toggle_pins_shortcut,
+        pin_clipboard: s.pin_clipboard_shortcut,
+        scan: s.scan_shortcut,
+        pin_ok,
+        scan_ok,
         capture_ok,
         toggle_ok,
         save_dir: app::save_directory().display().to_string(),
@@ -265,10 +269,12 @@ pub fn refresh_models() {
 }
 
 fn refresh_hotkey_status() {
-    let (capture_ok, toggle_ok) = app::hotkey_status();
+    let (capture_ok, toggle_ok, pin_ok, scan_ok) = app::hotkey_status();
     with(|h| {
         h.view.state.capture_ok = capture_ok;
         h.view.state.toggle_ok = toggle_ok;
+        h.view.state.pin_ok = pin_ok;
+        h.view.state.scan_ok = scan_ok;
     });
 }
 
@@ -294,8 +300,14 @@ fn apply(effect: SettingsEffect) {
             app::refresh_tray_tip();
             refresh_hotkey_status();
         }
-        SettingsEffect::SetTogglePins(sc) => {
-            settings::update(|s| s.toggle_pins_shortcut = sc);
+        SettingsEffect::SetOptional(target, sc) => {
+            use crate::ui::settings_view::HotkeyTarget;
+            settings::update(|s| match target {
+                HotkeyTarget::TogglePins => s.toggle_pins_shortcut = sc,
+                HotkeyTarget::PinClipboard => s.pin_clipboard_shortcut = sc,
+                HotkeyTarget::Scan => s.scan_shortcut = sc,
+                HotkeyTarget::Capture => unreachable!(),
+            });
             app::register_hotkeys();
             refresh_hotkey_status();
         }
@@ -361,6 +373,7 @@ fn apply(effect: SettingsEffect) {
                 with(|h| h.view.state.login = autostart::is_enabled());
             }
         }
+        SettingsEffect::CheckUpdate => updater::check_with_ui(),
         SettingsEffect::SetAutoUpdate(on) => updater::set_automatic(on),
         SettingsEffect::ModelsButton => {
             if app::is_downloading() {

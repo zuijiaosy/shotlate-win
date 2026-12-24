@@ -150,3 +150,25 @@ fn stitcher() -> ScrollStitcher { ScrollStitcher::new(60_000, 0) }
     assert_eq!(s.add(frame(30, 10, 8, false), None), StitchResult::Unchanged);
     assert_eq!(s.add(frame(60, 10, 8, false), None), StitchResult::Appended(30));
 }
+
+#[test]
+fn near_periodic_list_with_distinct_row_numbers() {
+    let list = |offset: usize| {
+        let mut data = vec![255; 560 * 500 * 4];
+        for y in 24..470 {
+            let line = (y + offset - 24) / 32;
+            let row = &mut data[y * 560 * 4..(y + 1) * 560 * 4];
+            if (y + offset) % 32 < 14 {
+                for x in (50..420).step_by(11) { row[x * 4..(x + 5) * 4].fill(60); }
+                row[100..120].fill((line * 11 % 200) as u8);
+            }
+        }
+        RgbaImage { width: 560, height: 500, data }
+    };
+    let mut s = ScrollStitcher::new(60000, 16);
+    s.add(list(0), None);
+    for offset in [60, 120, 180, 240] {
+        assert_eq!(s.add(list(offset), None), StitchResult::Appended(60));
+    }
+    assert_eq!(s.height(), 740);
+}

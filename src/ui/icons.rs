@@ -3,7 +3,7 @@
 
 use tiny_skia::{LineCap, PathBuilder, Stroke, StrokeDash};
 
-use crate::kit::annotation::{ArrowHead, DashStyle, MosaicEffect, MosaicMode, TextDecoration, Tool};
+use crate::kit::annotation::{ArrowHead, DashStyle, MosaicMode, TextDecoration, Tool};
 use crate::kit::color::Color;
 use crate::kit::geom::{Point, Rect};
 use crate::render::canvas::{Canvas, polyline_path, rounded_rect_path, stroke};
@@ -17,6 +17,7 @@ pub enum Icon {
     Translate,
     Pin,
     Scroll,
+    Gif,
     Cancel,
     Save,
     Done,
@@ -27,7 +28,6 @@ pub enum Icon {
     Arrow(ArrowHead),
     Text(TextDecoration),
     MosaicMode(MosaicMode),
-    MosaicEffect(MosaicEffect),
 }
 
 const W: f32 = 1.35;
@@ -46,11 +46,13 @@ fn poly(c: &mut Canvas, pts: &[(f32, f32)], origin: Point, color: Color, close: 
 /// Draws `icon` centered at `center` in `color`. `background` is the panel color, for knockouts.
 pub fn draw(c: &mut Canvas, icon: Icon, center: Point, color: Color, background: Color) {
     let o = Point::new(center.x - 8.0, center.y - 8.0);
-    let at = |x: f32, y: f32| Point::new(o.x + x, o.y + y);
+    let at = |x: f32, y: f32| o.offset(x, y);
     match icon {
         Icon::Scroll => {
-            c.stroke_rounded(&Rect::new(o.x + 3.0, o.y, 10.0, 16.0), 1.0, color, W);
-            poly(c, &[(8.0, 3.0), (8.0, 12.0), (5.0, 9.0), (8.0, 12.0), (11.0, 9.0)], o, color, false);
+            poly(c, &[(4.0, 2.5), (4.0, 13.5)], o, color, false);
+            poly(c, &[(2.0, 4.5), (4.0, 2.5), (6.0, 4.5)], o, color, false);
+            poly(c, &[(2.0, 11.5), (4.0, 13.5), (6.0, 11.5)], o, color, false);
+            for y in [4.0, 8.0, 12.0] { poly(c, &[(8.5, y), (14.0, y)], o, color, false); }
         }
         Icon::Tool(Tool::Rectangle) => c.stroke_rounded(&Rect::new(o.x + 2.0, o.y + 2.5, 12.0, 11.0), 1.5, color, W),
         Icon::Tool(Tool::Arrow) => {
@@ -67,10 +69,13 @@ pub fn draw(c: &mut Canvas, icon: Icon, center: Point, color: Color, background:
             }
         }
         Icon::Tool(Tool::Mosaic) => {
-            let r = Rect::new(o.x + 2.0, o.y + 2.5, 12.0, 11.0);
-            c.stroke_rounded(&r, 1.5, color, W);
-            for (i, j) in [(0, 0), (1, 1), (2, 0), (0, 2), (2, 2)] {
-                c.fill_rect(&Rect::new(r.x + 1.5 + i as f32 * 3.0, r.y + 1.5 + j as f32 * 2.7, 3.0, 2.7), color);
+            c.stroke_rounded(&Rect::new(o.x + 1.25, o.y + 2.75, 13.5, 10.5), 2.0, color, 1.25);
+            for i in 0..4 {
+                for j in 0..3 {
+                    if (i + j) % 2 == 0 {
+                        c.fill_rounded(&Rect::new(o.x + 3.15 + i as f32 * 2.6, o.y + 4.4 + j as f32 * 2.6, 1.95, 1.95), 0.35, color);
+                    }
+                }
             }
         }
         Icon::Tool(Tool::Magnifier) => {
@@ -100,14 +105,17 @@ pub fn draw(c: &mut Canvas, icon: Icon, center: Point, color: Color, background:
             }
             poly(c, &[(7.5, 2.0), (4.5, 5.0), (7.5, 8.0)], o, color, false);
         }
-        Icon::Ocr => {
-            let r = Rect::new(o.x - 3.0, o.y + 2.5, 22.0, 11.0);
-            c.fill_rounded(&r, 2.5, color);
-            c.text_centered("OCR", &r, 8.0, Weight::Bold, background);
+        Icon::Ocr | Icon::Gif => {
+            let r = Rect::new(o.x - 4.25, o.y + 1.0, 24.5, 14.0);
+            c.stroke_rounded(&r, 3.4, color, 1.25);
+            c.text_centered(if icon == Icon::Ocr { "OCR" } else { "GIF" }, &r, 8.3, Weight::Bold, color);
         }
         Icon::Translate => {
-            c.text_centered("文", &Rect::new(o.x - 1.0, o.y - 1.0, 11.0, 11.0), 9.0, Weight::Regular, color);
-            c.text_centered("A", &Rect::new(o.x + 7.0, o.y + 6.0, 10.0, 11.0), 9.5, Weight::Regular, color);
+            for line in [
+                &[(1.5, 4.0), (8.5, 4.0)][..], &[(5.0, 1.5), (5.0, 3.5)],
+                &[(7.5, 4.0), (5.0, 8.0), (1.5, 10.5)], &[(2.8, 5.5), (5.0, 8.0), (7.2, 9.5)],
+                &[(8.0, 14.5), (11.5, 6.0), (15.0, 14.5)], &[(9.5, 11.5), (13.5, 11.5)],
+            ] { poly(c, line, o, color, false); }
         }
         Icon::Pin => {
             // Push pin, tilted like SF Symbols' "pin".
@@ -199,26 +207,6 @@ pub fn draw(c: &mut Canvas, icon: Icon, center: Point, color: Color, background:
             poly(c, &[(3.0, 13.0), (1.5, 14.5)], o, color, false);
         }
         Icon::MosaicMode(MosaicMode::Rect) => c.dashed_rect(&Rect::new(o.x + 2.0, o.y + 3.0, 12.0, 10.0), color, 1.4, 2.5, 2.0),
-        Icon::MosaicEffect(MosaicEffect::Pixelate) => {
-            for i in 0..3 {
-                for j in 0..3 {
-                    c.fill_rect(&Rect::new(o.x + 2.5 + i as f32 * 4.0, o.y + 2.5 + j as f32 * 4.0, 3.2, 3.2), color);
-                }
-            }
-        }
-        Icon::MosaicEffect(MosaicEffect::Blur) => {
-            // A drop.
-            let mut pb = PathBuilder::new();
-            pb.move_to(o.x + 8.0, o.y + 1.5);
-            pb.cubic_to(o.x + 10.0, o.y + 5.0, o.x + 13.0, o.y + 7.5, o.x + 13.0, o.y + 10.0);
-            pb.cubic_to(o.x + 13.0, o.y + 13.0, o.x + 10.5, o.y + 14.5, o.x + 8.0, o.y + 14.5);
-            pb.cubic_to(o.x + 5.5, o.y + 14.5, o.x + 3.0, o.y + 13.0, o.x + 3.0, o.y + 10.0);
-            pb.cubic_to(o.x + 3.0, o.y + 7.5, o.x + 6.0, o.y + 5.0, o.x + 8.0, o.y + 1.5);
-            pb.close();
-            if let Some(p) = pb.finish() {
-                c.fill_path(&p, color);
-            }
-        }
     }
 }
 

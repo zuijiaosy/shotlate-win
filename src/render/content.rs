@@ -1,15 +1,12 @@
 //! Draws annotations and translations over the frozen screen. Shared by the on-screen overlay and the
 //! exporter so the saved image matches what was on screen (ContentRenderer in the macOS version).
 
-use std::cell::RefCell;
-use std::collections::HashMap;
-
 use tiny_skia::{FilterQuality, LineCap, LineJoin, Path, PathBuilder, Pixmap, Stroke, StrokeDash};
 
 use super::canvas::{Canvas, oval_path, polyline_path, rect_path, rounded_rect_path, stroke};
 use super::text::{self, Align, Weight};
 use crate::kit::annotation::{
-    AnnotationItem, ArrowHead, DashStyle, MAGNIFICATION, MosaicEffect, Shape, TextDecoration, TextMeasure, arrow_head_length, arrow_head_width,
+    AnnotationItem, ArrowHead, DashStyle, MAGNIFICATION, Shape, TextDecoration, TextMeasure, arrow_head_length, arrow_head_width,
     corner_radius,
 };
 use crate::kit::color::Color;
@@ -41,32 +38,21 @@ pub fn annotation_weight() -> Weight {
     Weight::Bold
 }
 
-/// The frozen screenshot, its size in points, and lazily made mosaic versions of it.
+/// The frozen screenshot and its size in points.
 pub struct Base {
     pub pixels: Pixmap,
     /// The screenshot's extent in points (origin 0,0).
     pub bounds: Rect,
-    effects: RefCell<HashMap<MosaicEffect, Pixmap>>,
 }
 
 impl Base {
     pub fn new(pixels: Pixmap, bounds: Rect) -> Base {
-        Base { pixels, bounds, effects: RefCell::new(HashMap::new()) }
+        Base { pixels, bounds }
     }
 
     /// Pixels per point.
     pub fn scale(&self) -> f32 {
-        self.pixels.width() as f32 / self.bounds.width.max(1.0)
-    }
-
-    fn with_effect<R>(&self, effect: MosaicEffect, f: impl FnOnce(&Pixmap) -> R) -> R {
-        let mut cache = self.effects.borrow_mut();
-        let scale = self.scale();
-        let pix = cache.entry(effect).or_insert_with(|| match effect {
-            MosaicEffect::Pixelate => super::canvas::pixelate(&self.pixels, (9.0 * scale).max(8.0).round() as usize),
-            MosaicEffect::Blur => super::canvas::blurred(&self.pixels, (9.0 * scale).round() as usize),
-        });
-        f(pix)
+        self.pixels.width() as f32 / self.bounds.width.max(f32::EPSILON)
     }
 }
 
@@ -100,18 +86,24 @@ impl<'a> ContentRenderer<'a> {
                 number += 1;
             }
             if Some(item.id) != hidden {
-                self.draw_item(c, item, number);
+                self.draw_item(c, item, number, items, draft);
             }
         }
         if let Some(draft) = draft {
             if matches!(draft.shape, Shape::Number(_)) {
                 number += 1;
             }
-            self.draw_item(c, draft, number);
+            self.draw_item(c, draft, number, items, Some(draft));
         }
     }
 
-    pub fn draw_item(&self, c: &mut Canvas, item: &AnnotationItem, number: usize) {
+    fn draw_masks(&self, c: &mut Canvas, items: &[AnnotationItem], draft: Option<&AnnotationItem>) {
+        for item in items.iter().chain(draft).filter(|i| i.is_mask()) {
+            self.draw_item(c, item, 0, &[], None);
+        }
+    }
+
+    pub fn draw_item(&self, c: &mut Canvas, item: &AnnotationItem, number: usize, items: &[AnnotationItem], draft: Option<&AnnotationItem>) {
         let color = item.color;
         let base_stroke = dashed(stroke(item.size), item.style.dash, item.size);
         match &item.shape {
@@ -139,19 +131,17 @@ impl<'a> ContentRenderer<'a> {
                     c.stroke_path(&p, color, &base_stroke);
                 }
             }
-            Shape::MosaicRect(r) => {
-                c.save();
-                c.clip_rect(r);
-                self.draw_effect(c, item.effect);
-                c.restore();
+            Shape::MosaicRect(r) => c.redact_rect(r, color),
+            Shape::MosaicBrush(points) if points.len() == 1 => {
+                let center = points[0];
+                let r = item.size / 2.0;
+                if let Some(path) = oval_path(&Rect::new(center.x - r, center.y - r, item.size, item.size)) {
+                    c.redact(&path, color);
+                }
             }
             Shape::MosaicBrush(points) => {
-                let pts = if points.len() == 1 { vec![points[0], points[0].offset(0.01, 0.0)] } else { points.clone() };
-                if let Some(outline) = smooth_path(&pts).and_then(|p| p.stroke(&stroke(item.size), c.device_scale())) {
-                    c.save();
-                    c.clip_path(&outline);
-                    self.draw_effect(c, item.effect);
-                    c.restore();
+                if let Some(outline) = smooth_path(points).and_then(|p| p.stroke(&stroke(item.size), c.device_scale())) {
+                    c.redact(&outline, color);
                 }
             }
             Shape::Text { text: s, origin, width } => {
@@ -195,6 +185,7 @@ impl<'a> ContentRenderer<'a> {
                     c.scale(MAGNIFICATION, MAGNIFICATION);
                     c.translate(-source.x, -source.y);
                     self.draw_base(c);
+                    self.draw_masks(c, items, draft);
                     c.restore();
                     c.stroke_path(&lens_path, color, &s);
                 }
@@ -217,11 +208,6 @@ impl<'a> ContentRenderer<'a> {
                 c.text_layout(&layout, origin, color.contrasting_text());
             }
         }
-    }
-
-    fn draw_effect(&self, c: &mut Canvas, effect: MosaicEffect) {
-        let bounds = self.base.bounds;
-        self.base.with_effect(effect, |pix| c.draw_image(pix.as_ref(), &bounds, FilterQuality::Nearest, 1.0));
     }
 }
 
@@ -355,11 +341,11 @@ pub fn arrow_path(tail: Point, tip: Point, size: f32) -> Option<Path> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kit::annotation::{ItemStyle, MosaicEffect};
+    use crate::kit::annotation::ItemStyle;
     use tiny_skia::Transform;
 
     fn item(shape: Shape, size: f32) -> AnnotationItem {
-        AnnotationItem { id: 1, shape, color: Color::rgb(1.0, 0.0, 0.0), size, effect: MosaicEffect::Pixelate, style: ItemStyle::default() }
+        AnnotationItem { id: 1, shape, color: Color::rgb(1.0, 0.0, 0.0), size, style: ItemStyle::default() }
     }
 
     #[test]

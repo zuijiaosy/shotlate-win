@@ -1,14 +1,46 @@
 #!/bin/bash
-# Runs a command line on the logged-in desktop of "tester" (a scheduled task) and waits for it.
-#   scripts/vm/guirun 'C:\shotlate\Shotlate.exe --check all C:\shotlate\check' [timeout seconds]
+# Run a command on the logged-in test desktop without storing or passing its password.
+set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 tmp="$(mktemp)"
+trap 'rm -f "$tmp"' EXIT
 printf '@echo off\r\ncd /d C:\\shotlate\r\n%s > C:\\shotlate\\last-run.txt 2>&1\r\necho %%ERRORLEVEL%% > C:\\shotlate\\last-exit.txt\r\n' "$1" > "$tmp"
 utmctl file push "Shotlate Win11" 'C:\shotlate\run.cmd' < "$tmp" 2>/dev/null
-"$here/gx" 'schtasks /end /tn ShotlateRun >nul 2>&1 & del /q C:\shotlate\last-exit.txt 2>nul & schtasks /create /tn ShotlateRun /tr "C:\shotlate\run.cmd" /sc once /st 23:59 /ru tester /rp shotlate /it /rl highest /f >nul && schtasks /run /tn ShotlateRun' >/dev/null
-for _ in $(seq 1 "${2:-300}"); do
-  "$here/gx" 'if exist C:\shotlate\last-exit.txt (type C:\shotlate\last-exit.txt)' | grep -qE '^[0-9]' && break
+launch=$(python3 - <<'PY'
+import base64
+script = r"""
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) {
+  Write-Output 'No interactive Windows desktop. Sign in to the VM first.'
+  exit 1
+}
+$task = 'ShotlateRun'
+if ((Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue).State -eq 'Running') {
+  Write-Output 'Another Shotlate test is still running.'
+  exit 1
+}
+Remove-Item 'C:\shotlate\last-exit.txt' -ErrorAction SilentlyContinue
+$action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/d /c C:\shotlate\run.cmd'
+$principal = New-ScheduledTaskPrincipal -UserId 'tester' -LogonType Interactive
+Register-ScheduledTask -TaskName $task -Action $action -Principal $principal -Force | Out-Null
+Start-ScheduledTask -TaskName $task
+"""
+print(base64.b64encode(script.encode("utf-16le")).decode("ascii"))
+PY
+)
+response=$("$here/gx" "powershell -NoProfile -NonInteractive -EncodedCommand $launch")
+if ! grep -qF '[exit 0]' <<< "$response"; then echo "$response" >&2; exit 1; fi
+deadline=$((SECONDS + ${2:-300}))
+while (( SECONDS < deadline )); do
+  status=$("$here/gx" 'if exist C:\shotlate\last-exit.txt (type C:\shotlate\last-exit.txt)' 2>/dev/null | tr -d '\r ' | head -1) || status=""
+  if [[ "$status" =~ ^-?[0-9]+$ ]]; then
+    utmctl file pull "Shotlate Win11" 'C:\shotlate\last-run.txt' 2>/dev/null
+    echo "exit: $status"
+    [[ "$status" = 0 ]] && exit 0
+    exit 1
+  fi
   sleep 1
 done
-utmctl file pull "Shotlate Win11" 'C:\shotlate\last-run.txt' 2>/dev/null
-echo "exit: $("$here/gx" 'type C:\shotlate\last-exit.txt' | head -1)"
+echo "Timed out waiting for the Windows desktop task" >&2
+exit 1

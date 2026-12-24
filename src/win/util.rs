@@ -182,3 +182,9 @@ pub fn trace(line: impl FnOnce() -> String) {
         let _ = writeln!(f, "{}", line());
     }
 }
+
+/// Tool windows use physical single-key commands. The IME must only intercept keys in edit controls.
+pub fn disable_ime(hwnd: HWND) {
+    use windows::Win32::UI::Input::Ime::{HIMC, ImmAssociateContext};
+    unsafe { ImmAssociateContext(hwnd, HIMC::default()); }
+}

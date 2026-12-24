@@ -5,7 +5,7 @@ use tiny_skia::PathBuilder;
 
 use super::icons::{self, Icon};
 use super::toolbar::ToolbarAction;
-use crate::kit::annotation::{ArrowHead, DashStyle, ItemStyle, MosaicEffect, MosaicMode, TextDecoration, Tool};
+use crate::kit::annotation::{ArrowHead, DashStyle, ItemStyle, MosaicMode, TextDecoration, Tool};
 use crate::kit::color::{Color, PALETTE, SELECTION_BLUE};
 use crate::kit::geom::{Point, Rect, Size};
 use crate::render::canvas::{Canvas, rounded_rect_path};
@@ -136,6 +136,7 @@ pub fn action_icon(action: ToolbarAction) -> Icon {
         ToolbarAction::Translate => Icon::Translate,
         ToolbarAction::Pin => Icon::Pin,
         ToolbarAction::Scroll => Icon::Scroll,
+        ToolbarAction::Gif => Icon::Gif,
         ToolbarAction::Cancel => Icon::Cancel,
         ToolbarAction::Save => Icon::Save,
         ToolbarAction::Done => Icon::Done,
@@ -169,7 +170,7 @@ pub fn draw_toolbar(c: &mut Canvas, t: &ToolbarLook, theme: &Theme) {
         } else if enabled && (t.hovered == Some(action) || t.pressed == Some(action)) {
             c.fill_rounded(&r.inset(1.0, 1.0), 6.0, theme.hover());
         }
-        let mut color = if active { SELECTION_BLUE } else if action == ToolbarAction::Done { SELECTION_BLUE } else { theme.label() };
+        let mut color = if active || action == ToolbarAction::Done { SELECTION_BLUE } else { theme.label() };
         if !enabled {
             color = color.with_alpha(0.35);
         }
@@ -245,7 +246,6 @@ pub struct StyleState {
     pub color: Color,
     pub size: f32,
     pub mosaic_mode: MosaicMode,
-    pub mosaic_effect: MosaicEffect,
     pub options: ItemStyle,
 }
 
@@ -255,7 +255,6 @@ pub enum StyleAction {
     Color(Color),
     CustomColor,
     MosaicMode(MosaicMode),
-    MosaicEffect(MosaicEffect),
     Dash(DashStyle),
     ArrowHead(ArrowHead),
     ToggleRounded,
@@ -299,12 +298,8 @@ pub fn style_items(s: &StyleState) -> (Vec<StyleItem>, Size) {
         *x += 28.0 + gap;
     };
     if s.tool == Tool::Mosaic {
-        for (mode, tip) in [(MosaicMode::Brush, "画笔涂抹"), (MosaicMode::Rect, "框选区域")] {
+        for (mode, tip) in [(MosaicMode::Rect, "框选区域"), (MosaicMode::Brush, "画笔涂抹")] {
             button(&mut items, &mut x, 28.0, StyleAction::MosaicMode(mode), StyleIcon::Icon(Icon::MosaicMode(mode)), s.mosaic_mode == mode, tip);
-        }
-        separator(&mut items, &mut x);
-        for (effect, tip) in [(MosaicEffect::Pixelate, "格子"), (MosaicEffect::Blur, "毛玻璃")] {
-            button(&mut items, &mut x, 28.0, StyleAction::MosaicEffect(effect), StyleIcon::Icon(Icon::MosaicEffect(effect)), s.mosaic_effect == effect, tip);
         }
         if s.mosaic_mode == MosaicMode::Brush {
             separator(&mut items, &mut x);
@@ -333,15 +328,15 @@ pub fn style_items(s: &StyleState) -> (Vec<StyleItem>, Size) {
                 button(&mut items, &mut x, 26.0, StyleAction::Text(d), StyleIcon::Icon(Icon::Text(d)), s.options.text == d, tip);
             }
         }
-        separator(&mut items, &mut x);
-        let mut matched = false;
-        for color in PALETTE {
-            let active = color.is_approximately(s.color);
-            matched |= active;
-            button(&mut items, &mut x, 24.0, StyleAction::Color(color), StyleIcon::Swatch(color), active, "颜色");
-        }
-        button(&mut items, &mut x, 24.0, StyleAction::CustomColor, StyleIcon::Rainbow, !matched, "自定义颜色");
     }
+    separator(&mut items, &mut x);
+    let mut matched = false;
+    for color in PALETTE {
+        let active = color.is_approximately(s.color);
+        matched |= active;
+        button(&mut items, &mut x, 24.0, StyleAction::Color(color), StyleIcon::Swatch(color), active, "颜色");
+    }
+    button(&mut items, &mut x, 24.0, StyleAction::CustomColor, StyleIcon::Rainbow, !matched, "自定义颜色");
     (items, Size::new(x - gap, height))
 }
 
@@ -536,7 +531,7 @@ pub fn draw_ocr_panel(c: &mut Canvas, origin: Point, line_count: usize, text: Op
     }
     let b = ocr_copy_button().offset(origin.x, origin.y);
     c.fill_rounded(&b, 6.0, if hovered == Some(1) { SELECTION_BLUE.with_alpha(0.9) } else { SELECTION_BLUE });
-    c.text_centered(if copied { "已复制 ✓" } else { "复制" }, &b, 13.0, Weight::Regular, Color::white(1.0));
+    c.text_centered(if copied { "已复制 ✓" } else { "复制 (C)" }, &b, 13.0, Weight::Regular, Color::white(1.0));
 }
 
 #[cfg(test)]
@@ -560,7 +555,6 @@ mod tests {
             color: PALETTE[0],
             size: 4.0,
             mosaic_mode: MosaicMode::Brush,
-            mosaic_effect: MosaicEffect::Pixelate,
             options: ItemStyle::default(),
         };
         let (items, size) = style_items(&s);
@@ -570,6 +564,6 @@ mod tests {
         assert!(size.width > 300.0);
         let mosaic = StyleState { tool: Tool::Mosaic, mosaic_mode: MosaicMode::Rect, ..s };
         let (items, _) = style_items(&mosaic);
-        assert_eq!(items.iter().filter(|i| matches!(i, StyleItem::Button { .. })).count(), 4);
+        assert_eq!(items.iter().filter(|i| matches!(i, StyleItem::Button { .. })).count(), 11);
     }
 }

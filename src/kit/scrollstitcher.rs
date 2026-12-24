@@ -218,6 +218,17 @@ fn offset(a: &Signatures, b: &Signatures, band: Range<usize>, hint: Option<i32>)
     let best = minima.iter().map(|&(_, s)| s).min_by(f64::total_cmp)?;
     let mut ties: Vec<_> = minima.into_iter().filter(|&(_, s)| s <= best * 1.5 + 1.5).collect();
     if ties.len() == 1 { return Some(ties[0].0); }
+    // Lists with changing row numbers can look periodic in the sparse scores. A unique exact
+    // match across the entire overlap is stronger evidence. True repeats still require a hint.
+    if best == 0.0 {
+        let mut exact = ties.iter().filter(|&&(d, _)| {
+            let len = (band.len() - d.unsigned_abs() as usize) * BANDS;
+            let x = (band.start + d.max(0) as usize) * BANDS;
+            let y = (band.start + (-d).max(0) as usize) * BANDS;
+            a.values[x..x + len] == b.values[y..y + len]
+        });
+        if let (Some(&(d, _)), None) = (exact.next(), exact.next()) { return Some(d); }
+    }
     // Repeating rows cannot prove direction or distance; never invent a seam.
     let target = hint?;
     ties.sort_by_key(|&(d, _)| (d - target).abs());

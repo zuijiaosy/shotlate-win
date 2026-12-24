@@ -17,6 +17,19 @@ impl std::fmt::Debug for RgbaImage {
 }
 
 impl RgbaImage {
+    pub fn pixmap(&self) -> Option<tiny_skia::Pixmap> {
+        let mut pix = tiny_skia::Pixmap::new(self.width, self.height)?;
+        if pix.data().len() != self.data.len() { return None; }
+        pix.data_mut().copy_from_slice(&self.data);
+        for rgba in pix.data_mut().chunks_exact_mut(4) {
+            let alpha = rgba[3] as u16;
+            if alpha != 255 {
+                for component in &mut rgba[..3] { *component = ((*component as u16 * alpha + 127) / 255) as u8; }
+            }
+        }
+        Some(pix)
+    }
+
     pub fn thumbnail(&self, max_width: u32, max_height: u32) -> Option<RgbaImage> {
         if self.width == 0 || self.height == 0 || max_width == 0 || max_height == 0 { return None; }
         let scale = (max_width as f64 / self.width as f64).min(max_height as f64 / self.height as f64).min(1.0);
@@ -46,6 +59,7 @@ impl RgbaImage {
     }
 
     /// The pixels of `x, y, w, h`, clamped to the image. Returns None when nothing is left.
+    #[cfg(test)]
     pub fn crop(&self, x: i64, y: i64, w: i64, h: i64) -> Option<RgbaImage> {
         let x0 = x.clamp(0, self.width as i64);
         let y0 = y.clamp(0, self.height as i64);

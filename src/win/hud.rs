@@ -50,6 +50,11 @@ pub fn register() {
 
 /// Shows `message` for 1.6 s on the monitor under the pointer, replacing any message still showing.
 pub fn show(message: &str) {
+    hide();
+    show_window(message);
+}
+
+pub fn hide() {
     CURRENT.with(|c| {
         let old = c.replace(0);
         if old != 0 {
@@ -58,6 +63,9 @@ pub fn show(message: &str) {
             }
         }
     });
+}
+
+fn show_window(message: &str) {
     let mut cursor = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut cursor);

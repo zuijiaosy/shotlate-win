@@ -32,19 +32,28 @@ python3 scripts/appcast.py --check                    # 确认 EdDSA 私钥和�
 
 ## 在 Windows 虚拟机里测试
 
-本机装了 UTM，虚拟机「Shotlate Win11」：Windows 11 ARM64 简体中文、微软拼音，账户 tester / shotlate，自动登录。x64 的 exe 在 ARM 上转译运行。
+本机使用 UTM 测试机「Shotlate Win11」（Windows 11 ARM64 简体中文、微软拼音，x64 程序由系统转译）。测试账户为 `tester`。
+
+免输密码启动：
+
+```bash
+utmctl start "Shotlate Win11"
+scripts/vm/gx 'query user'   # 等待 tester 出现在 console 会话后再运行桌面测试
+```
+
+Windows 自动登录后，`scripts/vm/guirun` 使用当前交互式会话运行桌面任务，无需传入密码。项目不保存测试密码。
 
 ```bash
 scripts/vm/install.sh           # 在虚拟机里用 Inno Setup 打正式安装包并装上（桌面图标、保留设置；--fresh 清空后装）
 scripts/vm/test.sh              # 交叉编译 → 拷进虚拟机 → --check all + --e2e → 日志和截图拉回 target/vm-e2e/
 scripts/vm/gx 'dir C:\shotlate' # 在虚拟机里执行命令（SYSTEM 身份，没有桌面）
-scripts/vm/guirun '<命令行>'     # 在 tester 的桌面上执行（计划任务），GUI 相关都要走这个
+scripts/vm/guirun '<命令行>'     # 在 tester 的桌面上执行（交互式计划任务，需先登录），GUI 相关都要走这个
 scripts/vm/record-demo.sh       # 录 README / 官网素材（见下方「README 素材」）
 scripts/vm/vmshot out.png       # 从 Mac 截虚拟机窗口
 scripts/vm/setup.sh             # 从零重建虚拟机（下载微软官方镜像 + 无人值守安装，约 30 分钟）
 ```
 
-`--e2e` 用 SendInput 像真人一样操作已安装的应用：热键截图、覆盖层是否拿到焦点、拖选、画标注、拼音输入、Ctrl+C 后剪贴板尺寸、Ctrl+S、首次下载模型、OCR、贴图和贴图上的文字选择、设置窗口，每步截图。可以只跑一段：`--e2e <输出目录> pin`（段名 esc / capture / save / ocr / pin / settings / translate）。被测应用带着 `SHOTLATE_TRACE=1` 启动，`util::trace` 会把调试信息追加到 `%TEMP%\shotlate-trace.log`（tester 的是 `C:\Users\tester\AppData\Local\Temp\shotlate-trace.log`），平时不写。虚拟机只有一块 1024×768、100% 缩放的屏幕，混合 DPI 多屏还得在真机上测。guest agent 的输出是 GBK，e2e.log 是 UTF-8，直接用 `utmctl file pull` 拉。
+`--e2e` 用 SendInput 像真人一样操作已安装的应用：热键截图、覆盖层是否拿到焦点、拖选、画标注、拼音输入、Ctrl+C 后剪贴板尺寸、Ctrl+S、首次下载模型、OCR、贴图和贴图上的文字选择、设置窗口，每步截图。可以只跑一段：`--e2e <输出目录> pin`（段名 esc / capture / save / ocr / pin / parity / settings / translate / scroll / pin-local / pin-live）。除 demo 外，先退出已有实例，测试会将被测应用的 APPDATA 指向输出目录内的独立配置，防止污染原有设置。pin-local 和 pin-live 要单独运行，分别用本机模拟接口和在线接口验证贴图翻译。pin-live 后可追加 bilibili、free、google 或 bing。被测应用带着 `SHOTLATE_TRACE=1` 启动，`util::trace` 会把调试信息追加到 `%TEMP%\shotlate-trace.log`（tester 的是 `C:\Users\tester\AppData\Local\Temp\shotlate-trace.log`），平时不写。虚拟机只有一块 1024×768、100% 缩放的屏幕，混合 DPI 多屏还得在真机上测。guest agent 的输出是 GBK，e2e.log 是 UTF-8，直接用 `utmctl file pull` 拉。
 
 ## 结构
 
@@ -80,9 +89,10 @@ tests/data/   OCR 测试图（mixed.png 有标准答案 mixed.txt）
 - **OCR 用 tract 跑 RapidOCR 的 PP-OCRv6 ONNX 模型**：检测 `PP-OCRv6_det_tiny`（1.8 MB）+ 识别 `PP-OCRv6_rec_small`（21.2 MB）。识别 tiny 认不出日文，不要换。**不需要 onnxruntime.dll**（原计划要下载 dll，改用纯 Rust 的 tract 后省掉了），只下载两个模型，约 23 MB。字符表在识别模型的元数据里。
 - tract 只能按具体输入尺寸优化：检测按图片尺寸缓存最近 4 个计划，识别按宽度档位（160…2560）缓存，太宽的按 1280 取整。符号尺寸的识别慢 3 倍，别用。
 - 体积：tract 的图处理代码用 `opt-level = "s"`（Cargo.toml 末尾），exe 从约 20 MB 降到约 13 MB（改成 panic = unwind 后约 14.7 MB），识别速度基本不变；`"z"` 能到更小但识别慢 30%，没用。
-- **翻译默认免费**：`kit::translator::translate` 按 `TranslationEngine` 分发，免费引擎使用腾讯 TranSmart 公开网页接口（非官方，无 Key），按 4000 个 UTF-16 单元拆分长段落，最多四批并发，再按原 ID 和顺序合并。大模型保持 OpenAI 兼容，默认 DeepSeek。设置的 `translationEngine` 缺失时，有 Key 的老用户保留 Llm，否则 Free；用户手动选择后尊重记录。`clientKey` 首次使用生成并保存，缓存区分引擎。
-- 默认截图热键 `Alt+Shift+A`（Alt+A 是微信截图、Ctrl+Alt+A 是 QQ 截图），隐藏/显示贴图 `Alt+Shift+H`。不抢 PrtScn。Mac 的 ⌘ 一律对应 Ctrl；重做同时支持 `Ctrl+Y` 和 `Ctrl+Shift+Z`；工具单键（`1`–`7`、X、Y、T）和 Mac 一样，可在悬停卡片上改。
-- 当前范围：截图 → 7 个标注 → 复制 / 保存 / 贴图（含文字选择）/ OCR / 翻译，外加手动和自动长截图、托盘、设置、自动更新。扫码、贴图再标注、贴图翻译、延时截图、剪贴板贴图仍未实现。
+- **翻译默认免费**：`kit::translator::translate` 分发到 B站 Index、腾讯（持久化名称仍为 `free`）、谷歌、必应或 OpenAI 兼容大模型。没有保存选择时，有 Key 用大模型，否则用 B站。各免费引擎按 UTF-16 长度分批并按原 ID 合并。用 `--check web-engines` 单独验证外部服务。
+- 默认截图热键 `Alt+Shift+A`（Alt+A 是微信截图、Ctrl+Alt+A 是 QQ 截图），隐藏/显示贴图 `Alt+Shift+H`，从剪贴板贴图 `Alt+Shift+V`，扫码默认不绑定。不抢 PrtScn。Mac 的 ⌘ 一律对应 Ctrl；重做同时支持 `Ctrl+Y` 和 `Ctrl+Shift+Z`；工具单键（`1`–`7`、X、Y、T、S、G）和 Mac 一样，可在悬停卡片上改。
+- 马赛克为不透明纯色，默认框选。识别输入、缓存、异步回调和放大镜都要考虑遮盖。贴图再标注与截图共用 `CaptureView`，贴图的原始像素和屏幕上的缩放预览分开。Windows WIC 解码剪贴板位图和图片文件，rxing 扫描多屏。
+- GIF 录制使用 `kit::gif` 和 `win::gif`，15 fps、60 秒、200 MB 上限，流式写入临时文件。结果窗口只提供复制、保存和放弃。复制的临时文件保留至少一天。
 - **长截图**：工具栏 `S` → `Effect::StartScroll` → `win::scroll`。GDI 每 50 ms 取帧，单个 worker 持有 `kit::scrollstitcher::ScrollStitcher`，待处理帧只保留最新一张；面板优先避让，宽选区时取帧前隐藏并 DwmFlush，之后无激活恢复。高度上限 60,000 px，原图预算 256 MiB，完成前处理最后一帧。自动模式用 SendInput，移出选区或切换窗口暂停；只有已处理本轮稳定后的帧才能判断进展，首次未滚动则暂停，确认两次无进展才完成。歧义匹配不猜接缝。结果使用 Arc 原图和有限尺寸缩略预览，关闭不复制原图。`--e2e <out> scroll` 验证真实桌面拼接、暂停、输出和宽选区面板排除。
 - 安装：Inno Setup，装到 `%LOCALAPPDATA%\Programs\Shotlate`，不要管理员权限、没有向导页。支持 Windows 10 2004 及以上，x64 和 ARM64 各一个安装包。
 - 自动更新：WinSparkle 0.9（安装包里带 WinSparkle.dll，开发构建没有，更新功能就不出现）。appcast 用和 Mac 版 Sparkle **同一把 EdDSA 密钥**签名，公钥在 `win/updater.rs`，CI 会检查私钥和它是一对。

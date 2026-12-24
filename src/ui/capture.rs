@@ -11,7 +11,7 @@ use tiny_skia::{Pixmap, Transform};
 use super::chrome::{self, CaretEdge, HoverCard, StyleAction, StyleItem, StyleState, Theme, ToolbarLook};
 use super::toolbar::{self, ToolbarAction};
 use crate::kit::annotation::{
-    AnnotationItem, Cursor, ItemHandle, ItemStyle, MosaicEffect, MosaicMode, ResizeHandle, Shape, TextDecoration, Tool, lens_center,
+    AnnotationItem, Cursor, ItemHandle, ItemStyle, MosaicMode, ResizeHandle, Shape, TextDecoration, Tool, lens_center,
 };
 use crate::kit::color::{Color, SELECTION_BLUE};
 use crate::kit::geom::{Point, Rect, Size};
@@ -76,6 +76,7 @@ pub struct TextInput {
 #[derive(Debug)]
 pub enum Effect {
     StartScroll(Rect),
+    StartGif(Rect),
     /// End the capture without output.
     Close,
     /// Copy the image and close; the platform shows "已复制到剪贴板".
@@ -186,6 +187,7 @@ const COALESCE: Duration = Duration::from_millis(600);
 pub struct CaptureView {
     pub monitor: String,
     base: Base,
+    pin_source: Option<Base>,
     window_rects: Vec<Rect>,
     theme: Theme,
     models_ready: bool,
@@ -214,6 +216,9 @@ pub struct CaptureView {
     text_edit: Option<TextEdit>,
     captioned_number_id: Option<u64>,
 
+    mosaic_mode: MosaicMode,
+    recognition_masks: Vec<AnnotationItem>,
+    pub(crate) input_revision: u64,
     recognition: Option<(Rect, Vec<OcrLine>)>,
     translation: Translation,
     busy: Option<Purpose>,
@@ -252,6 +257,7 @@ impl CaptureView {
         CaptureView {
             monitor,
             base: Base::new(pixels, bounds),
+            pin_source: None,
             window_rects,
             theme,
             models_ready,
@@ -277,6 +283,9 @@ impl CaptureView {
             tool: None,
             text_edit: None,
             captioned_number_id: None,
+            mosaic_mode: MosaicMode::Rect,
+            recognition_masks: Vec::new(),
+            input_revision: 0,
             recognition: None,
             translation: Translation::None,
             busy: None,
@@ -307,6 +316,26 @@ impl CaptureView {
     }
 
     // MARK: Accessors
+
+    /// Show a fitted copy while keeping the unscaled source for OCR and export.
+    pub fn start_pin_edit(&mut self, pixels: Pixmap, origin: Point) {
+        let b = self.bounds();
+        let w = pixels.width() as f32 / self.scale();
+        let h = pixels.height() as f32 / self.scale();
+        let fit = ((b.width - 16.0).max(1.0) / w).min((b.height - 84.0).max(1.0) / h).min(1.0);
+        let (w, h) = (w * fit, h * fit);
+        self.selection = Rect::new(origin.x.clamp(0.0, (b.width - w).max(0.0)), origin.y.clamp(0.0, (b.height - h).max(0.0)), w, h);
+        let scale = self.scale();
+        let mut canvas = Canvas::new(self.base.pixels.as_mut(), Transform::from_scale(scale, scale));
+        canvas.fill_rect(&self.selection, Color::white(1.0));
+        canvas.draw_image(pixels.as_ref(), &self.selection, tiny_skia::FilterQuality::Bilinear, 1.0);
+        self.pin_source = Some(Base::new(pixels, self.selection));
+        self.commit_selection();
+    }
+
+    fn content_base(&self) -> &Base {
+        self.pin_source.as_ref().unwrap_or(&self.base)
+    }
 
     pub fn bounds(&self) -> Rect {
         self.base.bounds
@@ -408,6 +437,21 @@ impl CaptureView {
 
     fn changed(&mut self) {
         self.dirty = true;
+        // Invalidate the job too: its callback can arrive after a new selection starts another OCR.
+        if (self.recognition.is_some() || self.busy.is_some()) && !self.input_matches() {
+            self.invalidate_recognition();
+        }
+    }
+
+    fn invalidate_recognition(&mut self) {
+        self.input_revision = self.input_revision.wrapping_add(1);
+        self.recognition = None;
+        self.recognition_masks.clear();
+        self.busy = None;
+        self.pending_blocks.clear();
+        self.translation = Translation::None;
+        self.toast = None;
+        self.close_ocr_panel();
     }
 
     fn is_selecting(&self) -> bool {
@@ -592,6 +636,7 @@ impl CaptureView {
     }
 
     fn selection_handle(&self, p: Point) -> Option<ResizeHandle> {
+        if self.pin_source.is_some() { return None; }
         ResizeHandle::ALL.into_iter().find(|h| {
             let q = h.point(&self.selection);
             (q.x - p.x).abs() <= 8.0 && (q.y - p.y).abs() <= 8.0
@@ -757,6 +802,7 @@ impl CaptureView {
             match self.tool {
                 Some(Tool::Text) => Cursor::IBeam,
                 Some(_) => Cursor::Crosshair,
+                None if self.pin_source.is_some() => Cursor::Arrow,
                 None => Cursor::OpenHand,
             }
         } else {
@@ -810,7 +856,7 @@ impl CaptureView {
                 }
             }
             if hit.is_none() && self.tool.is_none() && self.selection.contains(p) {
-                self.finish(Output::Copy);
+                self.finish(Output::Done);
                 return;
             }
         }
@@ -836,10 +882,10 @@ impl CaptureView {
         let _ = mods;
         if let (Some(tool), true) = (self.tool, self.selection.contains(p)) {
             self.begin_annotation(tool, p);
-        } else if self.selection.contains(p) {
+        } else if self.pin_source.is_none() && self.selection.contains(p) {
             self.drag = Drag::Moving(p, self.selection);
             self.cursor = Cursor::ClosedHand;
-        } else if self.items.is_empty() && matches!(self.translation, Translation::None) {
+        } else if self.pin_source.is_none() && self.items.is_empty() && matches!(self.translation, Translation::None) {
             // Dragging outside an untouched selection starts a new one.
             self.reset_selection();
             self.drag = Drag::Selecting(p);
@@ -1025,6 +1071,8 @@ impl CaptureView {
             self.select(None);
         } else if self.tool.is_some() {
             self.set_tool(None);
+        } else if self.pin_source.is_some() {
+            self.effects.push(Effect::Close);
         } else if self.items.is_empty() && matches!(self.translation, Translation::None) {
             self.reset_selection();
             let m = self.mouse;
@@ -1039,7 +1087,7 @@ impl CaptureView {
         }
         let Some(tool) = (if self.text_edit.is_some() { Some(Tool::Text) } else { self.item(self.selected_id).map(|i| i.tool()).or(self.tool) }) else { return };
         if tool == Tool::Mosaic {
-            let brush = self.item(self.selected_id).map_or(settings::get().mosaic_mode == MosaicMode::Brush, |i| i.shape.is_mosaic_brush());
+            let brush = self.item(self.selected_id).map_or(self.mosaic_mode == MosaicMode::Brush, |i| i.shape.is_mosaic_brush());
             if !brush {
                 return;
             }
@@ -1064,7 +1112,6 @@ impl CaptureView {
 
     fn reset_selection(&mut self) {
         self.commit_text();
-        self.busy = None;
         self.has_selection = false;
         self.selection = Rect::ZERO;
         self.tool = None;
@@ -1073,11 +1120,8 @@ impl CaptureView {
         self.redo_stack.clear();
         self.selected_id = None;
         self.hovered_id = None;
-        self.recognition = None;
-        self.translation = Translation::None;
-        self.pending_blocks.clear();
-        self.close_ocr_panel();
-        self.toast = None;
+        self.mosaic_mode = MosaicMode::Rect;
+        self.invalidate_recognition();
         self.layout_chrome();
     }
 
@@ -1095,7 +1139,7 @@ impl CaptureView {
         let size = settings::size_for(tool);
         let style = settings::style_for(tool);
         let id = self.new_id();
-        let new = |shape: Shape| AnnotationItem { id, shape, color, size, effect: MosaicEffect::Pixelate, style };
+        let new = |shape: Shape| AnnotationItem { id, shape, color, size, style };
         match tool {
             Tool::Text => self.begin_text_editing(Some(p), None),
             Tool::Number => {
@@ -1115,9 +1159,8 @@ impl CaptureView {
                 self.drag = Drag::Drawing(p);
             }
             Tool::Mosaic => {
-                let s = settings::get();
-                let shape = if s.mosaic_mode == MosaicMode::Brush { Shape::MosaicBrush(vec![p]) } else { Shape::MosaicRect(Rect::new(p.x, p.y, 0.0, 0.0)) };
-                self.draft = Some(AnnotationItem { effect: s.mosaic_effect, style: ItemStyle::default(), ..new(shape) });
+                let shape = if self.mosaic_mode == MosaicMode::Brush { Shape::MosaicBrush(vec![p]) } else { Shape::MosaicRect(Rect::new(p.x, p.y, 0.0, 0.0)) };
+                self.draft = Some(AnnotationItem { style: ItemStyle::default(), ..new(shape) });
                 self.drag = Drag::Drawing(p);
                 self.changed();
             }
@@ -1292,7 +1335,7 @@ impl CaptureView {
             }
         } else if !text.is_empty() {
             let id = self.new_id();
-            self.items.push(AnnotationItem { id, shape, color: e.color, size: e.size, effect: MosaicEffect::Pixelate, style: e.style });
+            self.items.push(AnnotationItem { id, shape, color: e.color, size: e.size, style: e.style });
             self.selected_id = Some(id);
         }
         if let Some(id) = self.captioned_number_id.take() {
@@ -1308,9 +1351,8 @@ impl CaptureView {
     // MARK: Style
 
     fn current_style(&self) -> Option<StyleState> {
-        let s = settings::get();
         if let Some(e) = &self.text_edit {
-            return Some(StyleState { tool: Tool::Text, color: e.color, size: e.size, mosaic_mode: s.mosaic_mode, mosaic_effect: s.mosaic_effect, options: e.style });
+            return Some(StyleState { tool: Tool::Text, color: e.color, size: e.size, mosaic_mode: self.mosaic_mode, options: e.style });
         }
         if let Some(item) = self.item(self.selected_id) {
             return Some(StyleState {
@@ -1318,7 +1360,6 @@ impl CaptureView {
                 color: item.color,
                 size: item.size,
                 mosaic_mode: if item.shape.is_mosaic_brush() { MosaicMode::Brush } else { MosaicMode::Rect },
-                mosaic_effect: item.effect,
                 options: item.style,
             });
         }
@@ -1327,8 +1368,7 @@ impl CaptureView {
             tool,
             color: settings::color_for(tool),
             size: settings::size_for(tool),
-            mosaic_mode: s.mosaic_mode,
-            mosaic_effect: s.mosaic_effect,
+            mosaic_mode: self.mosaic_mode,
             options: settings::style_for(tool),
         })
     }
@@ -1356,8 +1396,11 @@ impl CaptureView {
         match action {
             StyleAction::Size(_) => settings::set_size(style_tool, clamped.unwrap_or(0.0)),
             StyleAction::Color(c) => settings::set_color(style_tool, c),
-            StyleAction::MosaicMode(m) => settings::update(|s| s.mosaic_mode = m),
-            StyleAction::MosaicEffect(e) => settings::update(|s| s.mosaic_effect = e),
+            StyleAction::MosaicMode(m) => {
+                self.mosaic_mode = m;
+                self.set_tool(Some(Tool::Mosaic));
+                return;
+            }
             _ => {}
         }
         let mut new_options = None;
@@ -1406,9 +1449,6 @@ impl CaptureView {
                 }
                 if let StyleAction::Color(c) = action {
                     item.color = c;
-                }
-                if let StyleAction::MosaicEffect(e) = action {
-                    item.effect = e;
                 }
                 if let Some(o) = new_options {
                     item.style = o;
@@ -1461,7 +1501,7 @@ impl CaptureView {
             return;
         }
         match key {
-            Key::Enter => return self.finish(Output::Copy),
+            Key::Enter => return self.finish(Output::Done),
             Key::Backspace | Key::Delete => return self.delete_selected_item(),
             _ => {}
         }
@@ -1488,6 +1528,11 @@ impl CaptureView {
             return;
         }
         if !mods.is_empty() {
+            return;
+        }
+        if key == Key::Char('c') && self.ocr_panel.is_some() {
+            self.effects.push(Effect::CopyOcrPanelText);
+            self.close_ocr_panel();
             return;
         }
         if let Key::Char(c) = key {
@@ -1531,6 +1576,7 @@ impl CaptureView {
             });
             return;
         }
+        if self.pin_source.is_some() { return; }
         let b = self.bounds();
         if mods.is_empty() {
             let mut r = self.selection.offset(d.x, d.y);
@@ -1595,7 +1641,10 @@ impl CaptureView {
 
     fn card_view(&self, card: &Card) -> HoverCard {
         HoverCard {
-            title: card.action.title().to_string(),
+            title: match card.action {
+                ToolbarAction::Done | ToolbarAction::Pin if self.pin_source.is_some() => "完成标注".into(),
+                _ => card.action.title().into(),
+            },
             shortcut: card.action.shortcut(),
             editable: card.action.key_id().is_some(),
             note: card.note.clone().or_else(|| card.action.note().map(String::from)),
@@ -1678,7 +1727,7 @@ impl CaptureView {
         self.changed();
         let bounds = self.bounds();
         let size_rect = if self.has_selection || self.is_selecting() { (self.selection.width > 0.0).then_some(self.selection) } else { self.hover_rect };
-        self.top_bar = size_rect.map(|r| {
+        self.top_bar = size_rect.filter(|_| self.pin_source.is_none()).map(|r| {
             let s = chrome::top_bar_size(r.size());
             let mut top = Point::new(r.min_x(), r.min_y() - s.height - 6.0);
             if top.y < 4.0 {
@@ -1798,6 +1847,18 @@ impl CaptureView {
                 o.x = bounds.max_x() - panel.width - 4.0;
             }
             o.y = o.y.max(4.0).min(bounds.max_y() - panel.height - 4.0);
+            // On narrow screens neither side fits. Keep the toolbar and its style controls clickable.
+            let toolbar = Rect::from_origin_size(bar, size);
+            let controls = self.style_frame.map_or(toolbar, |(r, _, _)| toolbar.union(&r));
+            if !Rect::from_origin_size(o, panel).intersection(&controls).is_empty() {
+                let above = controls.min_y() - panel.height - 8.0;
+                let below = controls.max_y() + 8.0;
+                if above >= 4.0 {
+                    o.y = above;
+                } else if below + panel.height <= bounds.max_y() - 4.0 {
+                    o.y = below;
+                }
+            }
             let moved = self.ocr_panel.as_ref().is_some_and(|p| p.origin != o);
             if let Some(p) = &mut self.ocr_panel {
                 p.origin = o;
@@ -1837,6 +1898,17 @@ impl CaptureView {
             ToolbarAction::Ocr => self.run_ocr(),
             ToolbarAction::Translate => self.run_translation(),
             ToolbarAction::Pin => self.finish(Output::Pin),
+            ToolbarAction::Gif => {
+                if self.pin_source.is_some() {
+                    self.show_message("贴图标注时不能录制 GIF");
+                } else if self.selection.width < 20.0 || self.selection.height < 20.0 {
+                    self.show_message("选区太小了，录制 GIF 需要至少 20 × 20");
+                } else {
+                    set_last_selection(&self.monitor, self.selection);
+                    self.effects.push(Effect::StartGif(self.selection));
+                }
+            }
+            ToolbarAction::Scroll if self.pin_source.is_some() => self.show_message("贴图标注时不能长截图"),
             ToolbarAction::Scroll => {
                 if self.has_selection && self.busy.is_none() {
                     if self.selection.width < 48.0 || self.selection.height < 64.0 {
@@ -1849,25 +1921,26 @@ impl CaptureView {
             }
             ToolbarAction::Cancel => self.effects.push(Effect::Close),
             ToolbarAction::Save => self.finish(if self.shift_down { Output::SaveAs } else { Output::Save }),
-            ToolbarAction::Done => self.finish(Output::Copy),
+            ToolbarAction::Done => self.finish(Output::Done),
         }
     }
 
-    /// The selection's pixels.
+    fn masks(&self) -> impl Iterator<Item = &AnnotationItem> {
+        self.items.iter().chain(self.draft.as_ref()).filter(|i| i.is_mask())
+    }
+
+    fn input_matches(&self) -> bool {
+        self.selection == self.pending_rect && self.masks().eq(&self.recognition_masks)
+    }
+
+    /// Only redactions belong in OCR input. Never fall back to the unmasked screen.
     fn crop_selection(&self) -> Option<RgbaImage> {
-        let s = self.scale();
-        let r = self.selection.scaled(s).integral();
-        let pix = &self.base.pixels;
-        let data: Vec<u8> = pix.data().to_vec();
-        let full = RgbaImage { width: pix.width(), height: pix.height(), data };
-        full.crop(r.x as i64, r.y as i64, r.width as i64, r.height as i64)
+        self.render_selection(&self.masks().cloned().collect::<Vec<_>>(), &[])
     }
 
     fn start_recognition(&mut self, purpose: Purpose) -> bool {
-        if let Some((rect, _)) = &self.recognition {
-            if *rect == self.selection {
-                return false;
-            }
+        if self.recognition.is_some() && self.input_matches() {
+            return false;
         }
         if !self.models_ready {
             self.show_toast("文字识别组件还没有下载", Some(Duration::from_millis(3000)));
@@ -1875,6 +1948,7 @@ impl CaptureView {
             return true;
         }
         let Some(crop) = self.crop_selection() else { return true };
+        self.recognition_masks = self.masks().cloned().collect();
         self.busy = Some(purpose);
         self.pending_rect = self.selection;
         self.show_toast("正在识别文字…", None);
@@ -1929,7 +2003,8 @@ impl CaptureView {
     /// Lines in the recognized image's pixels, or an error message.
     pub fn recognition_finished(&mut self, result: Result<Vec<(String, Rect)>, String>) {
         let Some(purpose) = self.busy.take() else { return };
-        if self.pending_rect != self.selection {
+        if !self.input_matches() {
+            self.translation = Translation::None;
             self.show_toast("选区已改变，请重新识别", Some(Duration::from_millis(2500)));
             return;
         }
@@ -1941,7 +2016,7 @@ impl CaptureView {
                 return;
             }
         };
-        let s = self.scale();
+        let s = self.content_base().scale();
         let origin = self.selection.origin();
         let lines: Vec<OcrLine> = lines
             .into_iter()
@@ -2020,7 +2095,7 @@ impl CaptureView {
             }
             Ok(translations) => {
                 let rect = self.pending_rect;
-                let (Some(crop), true) = (self.crop_selection(), rect == self.selection) else {
+                let (Some(crop), true) = (self.crop_selection(), self.input_matches()) else {
                     self.translation = Translation::None;
                     self.show_toast("选区已改变，请重新翻译", Some(Duration::from_millis(2500)));
                     return;
@@ -2043,7 +2118,16 @@ impl CaptureView {
 
     /// The image copy / save would produce right now: the selection with annotations and visible translation.
     pub fn export_image(&self) -> Option<RgbaImage> {
-        let s = self.scale();
+        if let Some(draft) = self.draft.as_ref().filter(|i| i.is_mask()) {
+            let mut items = self.items.clone();
+            items.push(draft.clone());
+            return self.render_selection(&items, self.visible_translation());
+        }
+        self.render_selection(&self.items, self.visible_translation())
+    }
+
+    fn render_selection(&self, items: &[AnnotationItem], translation: &[TranslatedBlock]) -> Option<RgbaImage> {
+        let s = self.content_base().scale();
         let sel = self.selection;
         let w = (sel.width * s).round() as u32;
         let h = (sel.height * s).round() as u32;
@@ -2051,7 +2135,7 @@ impl CaptureView {
         {
             let ts = Transform::from_scale(s, s).pre_translate(-sel.x, -sel.y);
             let mut c = Canvas::new(pix.as_mut(), ts);
-            ContentRenderer::new(&self.base).draw(&mut c, &self.items, self.visible_translation());
+            ContentRenderer::new(self.content_base()).draw(&mut c, items, translation);
         }
         let data = pix.take_demultiplied();
         Some(RgbaImage { width: w.max(1), height: h.max(1), data })
@@ -2063,14 +2147,15 @@ impl CaptureView {
         if !self.has_selection || self.selection.width < 1.0 || self.selection.height < 1.0 {
             return;
         }
-        set_last_selection(&self.monitor, self.selection);
+        if self.pin_source.is_none() { set_last_selection(&self.monitor, self.selection); }
         let Some(image) = self.export_image() else {
             self.show_toast("导出图片失败", Some(Duration::from_millis(2500)));
             return;
         };
         let format = settings::get().image_format;
         self.effects.push(match output {
-            Output::Copy => Effect::Copy(image),
+            Output::Done if self.pin_source.is_some() => Effect::Pin(image, self.selection),
+            Output::Done | Output::Copy => Effect::Copy(image),
             Output::Save => Effect::Save(image, format),
             Output::SaveAs => Effect::SaveAs(image, format),
             Output::Pin => Effect::Pin(image, self.selection),
@@ -2174,7 +2259,7 @@ impl CaptureView {
                 c.save();
                 c.clip_rect(&focus);
                 let editing = self.text_edit.as_ref().and_then(|e| e.editing_id);
-                ContentRenderer::new(&self.base).draw_overlays(&mut c, &self.items, self.draft.as_ref(), editing, self.visible_translation());
+                ContentRenderer::new(self.content_base()).draw_overlays(&mut c, &self.items, self.draft.as_ref(), editing, self.visible_translation());
                 if self.ocr_boxes_visible {
                     if let Some((_, lines)) = &self.recognition {
                         for line in lines {
@@ -2198,7 +2283,7 @@ impl CaptureView {
                 // Nothing to draw: annotations need a selection.
             }
             c.stroke_rect(&focus.inset(-0.75, -0.75), SELECTION_BLUE, if self.has_selection || self.is_selecting() { 1.5 } else { 2.5 });
-            if self.has_selection {
+            if self.has_selection && self.pin_source.is_none() {
                 for h in ResizeHandle::ALL {
                     let p = h.point(&focus);
                     let sq = Rect::new(p.x - 3.5, p.y - 3.5, 7.0, 7.0);
@@ -2266,7 +2351,6 @@ impl CaptureView {
             shape: Shape::Text { text: shown.clone(), origin: e.origin, width: e.wrap },
             color: e.color,
             size: e.size,
-            effect: MosaicEffect::Pixelate,
             style: e.style,
         };
         for (x, y, w, h) in l.selection_rects(comp_start, comp_end) {
@@ -2274,7 +2358,7 @@ impl CaptureView {
         }
         if !shown.is_empty() {
             if e.style.text == TextDecoration::Background || e.style.text == TextDecoration::Outline {
-                ContentRenderer::new(&self.base).draw_item(c, &item, 0);
+                ContentRenderer::new(&self.base).draw_item(c, &item, 0, &[], None);
             } else {
                 c.text_layout(&l, e.origin, e.color);
             }
@@ -2312,6 +2396,7 @@ impl CaptureView {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Output {
+    Done,
     Copy,
     Save,
     SaveAs,

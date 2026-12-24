@@ -136,6 +136,21 @@ impl<'a> Canvas<'a> {
         self.pix.fill_path(path, &paint(color), FillRule::Winding, self.ts, self.clip.as_ref());
     }
 
+    /// Expand in device space so a partially touched pixel cannot retain any of the screenshot.
+    pub fn redact_rect(&mut self, rect: &Rect, color: Color) {
+        let Some(device) = skia_rect(rect).and_then(|r| r.transform(self.ts)).and_then(|r| r.round_out()) else { return };
+        let mut p = paint(color.with_alpha(1.0));
+        p.anti_alias = false;
+        self.pix.fill_rect(device.to_rect(), &p, Transform::identity(), self.clip.as_ref());
+    }
+
+    /// Never blend the original content into a redaction, including its edges.
+    pub fn redact(&mut self, path: &Path, color: Color) {
+        let mut p = paint(color.with_alpha(1.0));
+        p.anti_alias = false;
+        self.pix.fill_path(path, &p, FillRule::Winding, self.ts, self.clip.as_ref());
+    }
+
     pub fn fill_path_even_odd(&mut self, path: &Path, color: Color) {
         self.pix.fill_path(path, &paint(color), FillRule::EvenOdd, self.ts, self.clip.as_ref());
     }
@@ -294,63 +309,17 @@ fn blur_pass(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize, horizonta
     }
 }
 
-/// The screenshot as square blocks of their average color.
-pub fn pixelate(src: &Pixmap, block: usize) -> Pixmap {
-    let (w, h) = (src.width() as usize, src.height() as usize);
-    let mut out = src.clone();
-    let block = block.max(1);
-    let s = src.data();
-    let d = out.data_mut();
-    let mut by = 0;
-    while by < h {
-        let mut bx = 0;
-        while bx < w {
-            let (x1, y1) = ((bx + block).min(w), (by + block).min(h));
-            let mut sum = [0u64; 4];
-            for y in by..y1 {
-                for x in bx..x1 {
-                    let p = (y * w + x) * 4;
-                    for c in 0..4 {
-                        sum[c] += s[p + c] as u64;
-                    }
-                }
-            }
-            let n = ((x1 - bx) * (y1 - by)) as u64;
-            let avg: Vec<u8> = sum.iter().map(|v| (v / n) as u8).collect();
-            for y in by..y1 {
-                for x in bx..x1 {
-                    let p = (y * w + x) * 4;
-                    d[p..p + 4].copy_from_slice(&avg);
-                }
-            }
-            bx += block;
-        }
-        by += block;
-    }
-    out
-}
-
-/// A blurred copy of the screenshot ("frosted glass" mosaic).
-pub fn blurred(src: &Pixmap, radius: usize) -> Pixmap {
-    let mut out = src.clone();
-    box_blur_alpha(&mut out, (radius / 2).max(1));
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn pixelate_averages_blocks() {
-        let mut p = Pixmap::new(4, 2).unwrap();
-        p.fill(tiny_skia::Color::BLACK);
-        p.data_mut()[0..4].copy_from_slice(&[255, 255, 255, 255]);
-        let out = pixelate(&p, 2);
-        // Block of 4 pixels, one white: average 63.
-        assert_eq!(out.data()[0], 63);
-        assert_eq!(out.data()[4], 63);
-        assert_eq!(out.data()[8], 0);
+    fn redaction_overwrites_pixels_without_blending() {
+        let mut pix = Pixmap::new(4, 2).unwrap();
+        pix.fill(tiny_skia::Color::WHITE);
+        let mut c = Canvas::new(pix.as_mut(), Transform::identity());
+        c.redact_rect(&Rect::new(0.75, 0.75, 0.5, 0.5), Color::black(0.1));
+        assert_eq!(pix.data()[..12], [0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255]);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-use super::annotation::{ItemStyle, MosaicEffect, MosaicMode, Tool};
+use super::annotation::{ItemStyle, Tool};
 use super::color::{Color, PALETTE};
 use super::translator::{DEFAULT_BASE_URL, DEFAULT_MODEL, DEFAULT_TARGET_LANGUAGE};
 
@@ -34,6 +34,7 @@ impl Shortcut {
 
     /// Alt+Shift+A: close to ⌥A on the Mac, while Alt+A is WeChat's and Ctrl+Alt+A QQ's screenshot key.
     pub const CAPTURE: Shortcut = Shortcut::new(0x41, MOD_ALT | MOD_SHIFT);
+    pub const PIN_CLIPBOARD: Shortcut = Shortcut::new(0x56, MOD_ALT | MOD_SHIFT);
     pub const TOGGLE_PINS: Shortcut = Shortcut::new(0x48, MOD_ALT | MOD_SHIFT);
 
     /// `Ctrl+Alt+Shift+A`, the way Windows writes shortcuts.
@@ -110,6 +111,8 @@ pub struct Settings {
     pub capture_shortcut: Shortcut,
     /// None: the user cleared it.
     pub toggle_pins_shortcut: Option<Shortcut>,
+    pub pin_clipboard_shortcut: Option<Shortcut>,
+    pub scan_shortcut: Option<Shortcut>,
     /// None: the Downloads folder.
     pub save_directory: Option<String>,
     pub image_format: ImageFormat,
@@ -121,8 +124,6 @@ pub struct Settings {
     pub style_colors: HashMap<String, Color>,
     pub style_sizes: HashMap<String, f32>,
     pub style_options: HashMap<String, ItemStyle>,
-    pub mosaic_mode: MosaicMode,
-    pub mosaic_effect: MosaicEffect,
     /// The selection magnifier shows #RRGGBB (true) or "r, g, b".
     pub hex_color: bool,
     /// Whether the first-launch download prompt for the recognition models was shown.
@@ -136,6 +137,8 @@ impl Default for Settings {
             client_key: String::new(),
             capture_shortcut: Shortcut::CAPTURE,
             toggle_pins_shortcut: Some(Shortcut::TOGGLE_PINS),
+            pin_clipboard_shortcut: Some(Shortcut::PIN_CLIPBOARD),
+            scan_shortcut: None,
             save_directory: None,
             image_format: ImageFormat::Png,
             base_url: DEFAULT_BASE_URL.into(),
@@ -145,8 +148,6 @@ impl Default for Settings {
             style_colors: HashMap::new(),
             style_sizes: HashMap::new(),
             style_options: HashMap::new(),
-            mosaic_mode: MosaicMode::Brush,
-            mosaic_effect: MosaicEffect::Pixelate,
             hex_color: true,
             models_prompted: false,
         }

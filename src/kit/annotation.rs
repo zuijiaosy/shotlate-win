@@ -89,20 +89,10 @@ impl Tool {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MosaicMode {
-    #[default]
-    Brush,
     Rect,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum MosaicEffect {
-    #[default]
-    Pixelate,
-    Blur,
+    Brush,
 }
 
 /// Stroke pattern for rectangles, arrows and the pen.
@@ -177,7 +167,6 @@ pub struct AnnotationItem {
     pub shape: Shape,
     pub color: Color,
     pub size: f32,
-    pub effect: MosaicEffect,
     pub style: ItemStyle,
 }
 
@@ -303,6 +292,10 @@ pub fn lens_center(source: Point, radius: f32, bounds: &Rect) -> Point {
 }
 
 impl AnnotationItem {
+    pub fn is_mask(&self) -> bool {
+        matches!(self.shape, Shape::MosaicRect(_) | Shape::MosaicBrush(_))
+    }
+
     pub fn tool(&self) -> Tool {
         match self.shape {
             Shape::Rectangle(_) => Tool::Rectangle,
@@ -442,7 +435,7 @@ mod tests {
     }
 
     fn item(shape: Shape, size: f32) -> AnnotationItem {
-        AnnotationItem { id: 1, shape, color: Color::rgb(1.0, 0.0, 0.0), size, effect: MosaicEffect::Pixelate, style: ItemStyle::default() }
+        AnnotationItem { id: 1, shape, color: Color::rgb(1.0, 0.0, 0.0), size, style: ItemStyle::default() }
     }
 
     #[test]

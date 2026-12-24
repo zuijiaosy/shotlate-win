@@ -32,7 +32,7 @@ struct Capture {
     panel_rect: RECT, hides_panel: bool, scroll_point: POINT,
     next_frame: u64, step_serial: u64, processed_at: Option<Instant>,
 }
-struct ResultView { hwnd: HWND, image: Arc<RgbaImage>, pixels: Pixmap, scale: f32, width: f32, height: f32, offset: f32, status: String }
+struct ResultView { hwnd: HWND, image: Arc<RgbaImage>, pixels: Pixmap, scale: f32, width: f32, height: f32, view: scroll_view::Viewport, status: String }
 thread_local! {
     static CAPTURE: RefCell<Option<Capture>> = const { RefCell::new(None) };
     static RESULT: RefCell<Option<ResultView>> = const { RefCell::new(None) };
@@ -72,9 +72,11 @@ pub fn begin(rect: RECT, scale: f32) {
     let scroll_point = [center, POINT { x: rect.left + 8, y: rect.top + 8 }, POINT { x: rect.right - 8, y: rect.top + 8 },
         POINT { x: rect.left + 8, y: rect.bottom - 8 }].into_iter().find(|&p| !inside(&panel_rect, p)).unwrap_or(center);
     let Ok(hwnd) = (unsafe { CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, CLASS, w!("Shotlate 长截图"), WS_POPUP | WS_BORDER, x, y, panel_w, panel_h, None, None, None, None) }) else { return };
+    // On Windows 10 2004+ DWM can leave the panel out without hiding it between mouse down and up.
+    let hides_panel = hides_panel && unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_err() };
     let id = IDS.fetch_add(1, Ordering::Relaxed);
     let shared: Shared = Arc::new((Mutex::new(Work::default()), Condvar::new()));
-    let border = create_border(rect, scale);
+    let border = create_border(rect, scale, [40, 150, 240, 255]);
     CAPTURE.with(|s| *s.borrow_mut() = Some(Capture { id, hwnd, border, rect, target, scale, shared: shared.clone(), preview: None,
         height: 0, status: "在框内滚动，或点击自动滚动".into(), auto: AutoScroll::default(), sent: None, changed: Instant::now(),
         progress: false, lost: false, recovering: false, width: (panel_w - 2) as f32 / scale, panel_height: (panel_h - 2) as f32 / scale,
@@ -135,7 +137,7 @@ pub fn begin(rect: RECT, scale: f32) {
     sample();
 }
 
-fn create_border(r: RECT, scale: f32) -> Vec<HWND> {
+pub(super) fn create_border(r: RECT, scale: f32, color: [u8; 4]) -> Vec<HWND> {
     let n = (2.0 * scale).round().max(1.0) as i32;
     let regions = [(r.left - n, r.top - n, r.right - r.left + 2 * n, n), (r.left - n, r.bottom, r.right - r.left + 2 * n, n),
         (r.left - n, r.top, n, r.bottom - r.top), (r.right, r.top, n, r.bottom - r.top)];
@@ -144,7 +146,7 @@ fn create_border(r: RECT, scale: f32) -> Vec<HWND> {
             BORDER, w!(""), WS_POPUP, x, y, w, h, None, None, None, None).ok()?;
         let mut pix = Pixmap::new(w as u32, h as u32)?;
         for py in 0..h { for px in 0..w { if (px + py) / (4 * n) % 2 == 0 {
-            let i = (py * w + px) as usize * 4; pix.data_mut()[i..i+4].copy_from_slice(&[40, 150, 240, 255]);
+            let i = (py * w + px) as usize * 4; pix.data_mut()[i..i+4].copy_from_slice(&color);
         } } }
         layered::update(hwnd, &pix, POINT { x, y }); let _ = ShowWindow(hwnd, SW_SHOWNA); Some(hwnd)
     }).collect()
@@ -234,9 +236,10 @@ fn show_result(image: RgbaImage, scale: f32) {
     let Some(pixels) = image.thumbnail(1024, 8192).and_then(pixels) else { hud::show("长截图太大，无法打开预览"); return };
     let Ok(hwnd) = (unsafe { CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLASS, w!("Shotlate 长截图"), WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
         monitor.rect.left + 20, monitor.rect.top + 20, (width * scale) as i32, (height * scale) as i32, None, None, None, None) }) else { return };
+    util::disable_ime(hwnd);
     let mut client = RECT::default(); unsafe { let _ = GetClientRect(hwnd, &mut client); }
-    let status = format!("{} × {} px", image.width, image.height);
-    RESULT.with(|s| *s.borrow_mut() = Some(ResultView { hwnd, image: Arc::new(image), pixels, scale, width: client.right as f32 / scale, height: client.bottom as f32 / scale, offset: 0.0, status }));
+    let status = format!("{} × {} px · Ctrl + 滚轮缩放，Shift + 滚轮横移，0 复位", image.width, image.height);
+    RESULT.with(|s| *s.borrow_mut() = Some(ResultView { hwnd, image: Arc::new(image), pixels, scale, width: client.right as f32 / scale, height: client.bottom as f32 / scale, view: Default::default(), status }));
     unsafe { let _ = ShowWindow(hwnd, SW_SHOW); let _ = SetForegroundWindow(hwnd); }
 }
 fn close_result() {
@@ -264,8 +267,8 @@ fn result_action(index: usize) {
 fn paint(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default(); let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
     let dark = util::is_dark_mode();
-    let frame = with(|s| if s.hwnd == hwnd { scroll_view::render(s.width, s.panel_height, s.scale, s.preview.as_ref(), &s.status, s.auto.running, false, 0.0, dark) } else { None }).flatten()
-        .or_else(|| with_result(|s| if s.hwnd == hwnd { scroll_view::render(s.width, s.height, s.scale, Some(&s.pixels), &s.status, false, true, s.offset, dark) } else { None }).flatten());
+    let frame = with(|s| if s.hwnd == hwnd { scroll_view::render(s.width, s.panel_height, s.scale, s.preview.as_ref(), &s.status, s.auto.running, false, Default::default(), dark) } else { None }).flatten()
+        .or_else(|| with_result(|s| if s.hwnd == hwnd { scroll_view::render(s.width, s.height, s.scale, Some(&s.pixels), &s.status, false, true, s.view, dark) } else { None }).flatten());
     if let Some(frame) = frame { util::blit(hdc, 0, 0, &frame); }
     unsafe { let _ = EndPaint(hwnd, &ps); }
 }
@@ -290,16 +293,30 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_MOUSEWHEEL if !capture => {
             let delta = ((wp.0 >> 16) as u16 as i16) as f32;
+            let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+            let shift = unsafe { GetKeyState(windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0 as i32) } < 0;
             with_result(|s| {
-                let image_h = (s.width - 24.0) * s.image.height as f32 / s.image.width as f32;
-                s.offset = (s.offset - delta / 120.0 * 60.0).clamp(0.0, (image_h - (s.height - 144.0)).max(0.0));
+                let step = delta / 120.0;
+                let factor = if ctrl { 1.2f32.powf(step) } else { 1.0 };
+                let dx = if !ctrl && shift { -step * 60.0 } else { 0.0 };
+                let dy = if !ctrl && !shift { -step * 60.0 } else { 0.0 };
+                s.view.adjust(s.width, s.height, s.image.height as f32 / s.image.width as f32, factor, dx, dy);
             }); repaint(hwnd); return LRESULT(0);
         }
         WM_KEYDOWN => {
             let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
             if wp.0 == VK_ESCAPE.0 as usize { if capture { finish(true); } else { close_result(); } }
             else if capture && wp.0 == 13 { finish(false); }
-            else if !capture && ctrl { match wp.0 { 0x43 => result_action(0), 0x53 => result_action(1), 0x54 => result_action(2), _ => {} } }
+            else if !capture {
+                match wp.0 {
+                    13 if !ctrl => result_action(0),
+                    0x30 => { with_result(|s| s.view = Default::default()); repaint(hwnd); }
+                    0x43 => result_action(0),
+                    0x53 => result_action(1),
+                    0x54 => result_action(2),
+                    _ => {}
+                }
+            }
             return LRESULT(0);
         }
         _ => {}

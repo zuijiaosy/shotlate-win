@@ -52,6 +52,8 @@ pub enum Field {
 pub enum HotkeyTarget {
     Capture,
     TogglePins,
+    PinClipboard,
+    Scan,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -71,6 +73,10 @@ pub struct SettingsState {
     pub toggle_pins: Option<Shortcut>,
     pub capture_ok: bool,
     pub toggle_ok: bool,
+    pub pin_clipboard: Option<Shortcut>,
+    pub scan: Option<Shortcut>,
+    pub pin_ok: bool,
+    pub scan_ok: bool,
     pub save_dir: String,
     pub format: ImageFormat,
     pub language: String,
@@ -90,7 +96,7 @@ pub struct SettingsState {
 pub enum SettingsEffect {
     SetEngine(TranslationEngine),
     SetCapture(Shortcut),
-    SetTogglePins(Option<Shortcut>),
+    SetOptional(HotkeyTarget, Option<Shortcut>),
     /// A shortcut is being recorded: the global ones must not fire meanwhile.
     PauseHotkeys,
     ResumeHotkeys,
@@ -102,6 +108,7 @@ pub enum SettingsEffect {
     ResetTranslation,
     SetLogin(bool),
     SetAutoUpdate(bool),
+    CheckUpdate,
     /// Download, cancel or re-download the recognition models, depending on `Models`.
     ModelsButton,
     /// The visible text boxes changed (pane switch): place them at `fields()`.
@@ -114,7 +121,7 @@ enum Hit {
     Engine(usize),
     Pane(Pane),
     Recorder(HotkeyTarget),
-    ClearPins,
+    Clear(HotkeyTarget),
     ChooseFolder,
     Format(ImageFormat),
     Language(usize),
@@ -123,6 +130,7 @@ enum Hit {
     Reset,
     Login,
     AutoUpdate,
+    CheckUpdate,
     Models,
 }
 
@@ -288,13 +296,21 @@ impl SettingsView {
                 self.state.capture = shortcut.clone();
                 self.effects.push(SettingsEffect::SetCapture(shortcut));
             }
-            HotkeyTarget::TogglePins => {
-                self.state.toggle_pins = Some(shortcut.clone());
-                self.effects.push(SettingsEffect::SetTogglePins(Some(shortcut)));
-            }
+            _ => self.set_optional(target, Some(shortcut)),
         }
         self.effects.push(SettingsEffect::ResumeHotkeys);
         true
+    }
+
+    fn set_optional(&mut self, target: HotkeyTarget, shortcut: Option<Shortcut>) {
+        let field = match target {
+            HotkeyTarget::TogglePins => &mut self.state.toggle_pins,
+            HotkeyTarget::PinClipboard => &mut self.state.pin_clipboard,
+            HotkeyTarget::Scan => &mut self.state.scan,
+            HotkeyTarget::Capture => return,
+        };
+        *field = shortcut.clone();
+        self.effects.push(SettingsEffect::SetOptional(target, shortcut));
     }
 
     pub fn stop_recording(&mut self) {
@@ -307,7 +323,7 @@ impl SettingsView {
         match hit {
             Hit::Engine(i) => {
                 if !self.state.testing {
-                    self.state.engine = if i == 0 { TranslationEngine::Free } else { TranslationEngine::Llm };
+                    self.state.engine = TranslationEngine::ALL[i];
                     self.state.test_result = None;
                     self.effects.push(SettingsEffect::SetEngine(self.state.engine));
                     self.effects.push(SettingsEffect::FieldsChanged);
@@ -324,10 +340,7 @@ impl SettingsView {
                     }
                 }
             }
-            Hit::ClearPins => {
-                self.state.toggle_pins = None;
-                self.effects.push(SettingsEffect::SetTogglePins(None));
-            }
+            Hit::Clear(target) => self.set_optional(target, None),
             Hit::ChooseFolder => self.effects.push(SettingsEffect::ChooseFolder),
             Hit::Format(f) => {
                 self.state.format = f;
@@ -341,7 +354,7 @@ impl SettingsView {
             }
             Hit::Link => self.effects.push(SettingsEffect::OpenUrl(DEEPSEEK_URL.into())),
             Hit::Test => {
-                if !self.state.testing && (self.state.engine == TranslationEngine::Free || self.state.api_key_present) {
+                if !self.state.testing && (self.state.engine != TranslationEngine::Llm || self.state.api_key_present) {
                     self.state.testing = true;
                     self.state.test_result = None;
                     self.effects.push(SettingsEffect::TestConnection);
@@ -352,6 +365,7 @@ impl SettingsView {
                 self.state.login = !self.state.login;
                 self.effects.push(SettingsEffect::SetLogin(self.state.login));
             }
+            Hit::CheckUpdate => self.effects.push(SettingsEffect::CheckUpdate),
             Hit::AutoUpdate => {
                 if let Some(on) = self.state.auto_update {
                     self.state.auto_update = Some(!on);
@@ -403,29 +417,35 @@ impl SettingsView {
         match self.pane {
             Pane::Shortcuts => {
                 let top = 64.0;
-                v.push(Elem::Card(Rect::new(x, top, w, ROW * 2.0)));
+                v.push(Elem::Card(Rect::new(x, top, w, ROW * 4.0)));
                 row_label(&mut v, "截图", top);
                 let rec = Rect::new(right - 200.0, top + 8.0, 200.0, 30.0);
                 v.push(Elem::Recorder { target: HotkeyTarget::Capture, rect: rec, shortcut: Some(s.capture.clone()), recording: self.recording == Some(HotkeyTarget::Capture) });
                 if !s.capture_ok {
                     v.push(Elem::Label { text: "已被其他程序占用".into(), at: Point::new(rec.x - 116.0, top + 15.0), size: 12.0, weight: Weight::Regular, color: Tone::Danger });
                 }
-                v.push(Elem::Divider(Rect::new(x + 16.0, top + ROW, w - 16.0, 0.5)));
-                let y = top + ROW;
-                row_label(&mut v, "隐藏 / 显示全部贴图", y);
-                let has = s.toggle_pins.is_some();
-                let rec = Rect::new(right - 200.0 - if has { 62.0 } else { 0.0 }, y + 8.0, 200.0, 30.0);
-                v.push(Elem::Recorder { target: HotkeyTarget::TogglePins, rect: rec, shortcut: s.toggle_pins.clone(), recording: self.recording == Some(HotkeyTarget::TogglePins) });
-                if has {
-                    v.push(Elem::Button { hit: Hit::ClearPins, rect: Rect::new(right - 54.0, y + 9.0, 54.0, 28.0), label: "清除".into(), primary: false, enabled: true });
-                }
-                if has && !s.toggle_ok {
-                    v.push(Elem::Label { text: "已被占用".into(), at: Point::new(rec.x - 70.0, y + 15.0), size: 12.0, weight: Weight::Regular, color: Tone::Danger });
+                let optional = [
+                    (HotkeyTarget::PinClipboard, "从剪贴板贴图", &s.pin_clipboard, s.pin_ok),
+                    (HotkeyTarget::TogglePins, "隐藏 / 显示全部贴图", &s.toggle_pins, s.toggle_ok),
+                    (HotkeyTarget::Scan, "扫描屏幕上的二维码", &s.scan, s.scan_ok),
+                ];
+                for (i, (target, title, shortcut, ok)) in optional.into_iter().enumerate() {
+                    let y = top + ROW * (i + 1) as f32;
+                    v.push(Elem::Divider(Rect::new(x + 16.0, y, w - 16.0, 0.5)));
+                    row_label(&mut v, title, y);
+                    let rec = Rect::new(right - 174.0 - if shortcut.is_some() { 62.0 } else { 0.0 }, y + 8.0, 174.0, 30.0);
+                    v.push(Elem::Recorder { target, rect: rec, shortcut: shortcut.clone(), recording: self.recording == Some(target) });
+                    if shortcut.is_some() {
+                        v.push(Elem::Button { hit: Hit::Clear(target), rect: Rect::new(right - 54.0, y + 9.0, 54.0, 28.0), label: "清除".into(), primary: false, enabled: true });
+                        if !ok {
+                            v.push(Elem::Label { text: "已被占用".into(), at: Point::new(rec.x - 60.0, y + 15.0), size: 12.0, weight: Weight::Regular, color: Tone::Danger });
+                        }
+                    }
                 }
                 footer(
                     &mut v,
-                    "全局快捷键，在任何应用里都能用。点一下按键框，再按下新的组合键（需要带 Ctrl、Alt 或 Win；F1–F12 可以单独用），Esc 取消。\n\n截图时各个工具的单键快捷键（1–7、X、Y、T），在工具栏按钮的悬停卡片上修改。",
-                    top + ROW * 2.0 + 12.0,
+                    "全局快捷键，在任何应用里都能用。点一下按键框，再按下新的组合键（需要带 Ctrl、Alt 或 Win；F1–F12 可以单独用），Esc 取消。\n\n截图时各个工具的单键快捷键（1–7、X、Y、T、S、G），在工具栏按钮的悬停卡片上修改。",
+                    top + ROW * 4.0 + 12.0,
                 );
             }
             Pane::Save => {
@@ -456,8 +476,9 @@ impl SettingsView {
                 row_label(&mut v, "翻译引擎", top);
                 v.push(Elem::Segmented {
                     rect: Rect::new(right - 330.0, top + 9.0, 330.0, 28.0),
-                    options: vec!["免费翻译".into(), "大模型".into()],
-                    selected: usize::from(llm), hit: Hit::Engine,
+                    options: TranslationEngine::ALL.iter().map(|e| e.label().into()).collect(),
+                    selected: TranslationEngine::ALL.iter().position(|e| *e == s.engine).unwrap_or(0),
+                    hit: Hit::Engine,
                 });
                 row_label(&mut v, "译成", top + ROW);
                 v.push(Elem::Segmented {
@@ -491,7 +512,13 @@ impl SettingsView {
                     v.push(Elem::Link { rect: Rect::new(x + 4.0, fy, lw, lh), text: link.into() });
                     footer(&mut v, "支持 OpenAI 兼容接口，默认使用 DeepSeek。API Key 用 DPAPI 加密保存在本机。只发送识别出的文字，截图不会上传。", fy + 24.0);
                 } else {
-                    footer(&mut v, "腾讯交互翻译，无需 API Key。只发送识别出的文字，截图不会上传。免费服务暂时不可用时，可以切换到大模型。", fy);
+                    let note = match s.engine {
+                        TranslationEngine::Bilibili => "B站 Index 翻译模型，免费使用。",
+                        TranslationEngine::Google => "谷歌翻译，部分网络环境需要代理。",
+                        TranslationEngine::Bing => "微软必应翻译，首次请求需要先连接必应。",
+                        _ => "腾讯交互翻译，使用公开网页接口。",
+                    };
+                    footer(&mut v, &format!("{note}无需 API Key。只发送识别出的文字，截图不会上传。服务不可用时可切换引擎。"), fy);
                 }
             }
             Pane::General => {
@@ -503,7 +530,10 @@ impl SettingsView {
                 row_label(&mut v, "自动检查更新", top + ROW);
                 let available = s.auto_update.is_some();
                 v.push(Elem::Toggle { hit: Hit::AutoUpdate, rect: Rect::new(right - 40.0, top + ROW + 12.0, 40.0, 22.0), on: s.auto_update.unwrap_or(false), enabled: available });
-                if !available {
+                if available {
+                    v.push(Elem::Button { hit: Hit::CheckUpdate, rect: Rect::new(right - 164.0, top + ROW + 9.0, 104.0, 28.0),
+                        label: "检查更新…".into(), primary: false, enabled: true });
+                } else {
                     v.push(Elem::Label { text: "这个版本不支持".into(), at: Point::new(right - 150.0, top + ROW + 15.0), size: 12.0, weight: Weight::Regular, color: Tone::Secondary });
                 }
 
@@ -726,8 +756,9 @@ pub fn api_key_center() -> Point {
     Point::new(CONTENT_X + CONTENT_W - 16.0 - 165.0, 64.0 + ROW * 2.0 + 8.0 + 15.0)
 }
 
-pub fn engine_center(llm: bool) -> Point {
-    Point::new(CONTENT_X + CONTENT_W - 16.0 - if llm { 82.5 } else { 247.5 }, 64.0 + 23.0)
+pub fn engine_center(engine: TranslationEngine) -> Point {
+    let index = TranslationEngine::ALL.iter().position(|e| *e == engine).unwrap_or(0);
+    Point::new(CONTENT_X + CONTENT_W - 16.0 - 330.0 + 66.0 * (index as f32 + 0.5), 64.0 + 23.0)
 }
 
 pub fn test_button_center() -> Point {
@@ -814,6 +845,10 @@ mod tests {
             capture: Shortcut::CAPTURE,
             toggle_pins: Some(Shortcut::TOGGLE_PINS),
             capture_ok: true,
+            pin_clipboard: Some(Shortcut::PIN_CLIPBOARD),
+            scan: None,
+            pin_ok: true,
+            scan_ok: true,
             toggle_ok: true,
             save_dir: "C:\\Users\\tester\\Downloads".into(),
             format: ImageFormat::Png,
@@ -863,12 +898,38 @@ mod tests {
     fn free_engine_hides_secrets_and_tests_without_key() {
         let mut v = SettingsView::new(state(), Theme { dark: false });
         v.set_pane(Pane::Translate); v.state.api_key_present = false;
-        click(&mut v, engine_center(false));
+        click(&mut v, engine_center(TranslationEngine::Free));
         assert_eq!(v.state.engine, TranslationEngine::Free);
         assert!(v.fields().is_empty());
         assert!(v.drain_effects().contains(&SettingsEffect::SetEngine(TranslationEngine::Free)));
         let at = center_of(&v, Hit::Test); click(&mut v, at);
         assert!(v.drain_effects().contains(&SettingsEffect::TestConnection));
+    }
+
+    #[test]
+    fn each_online_engine_can_be_selected() {
+        let mut v = SettingsView::new(state(), Theme { dark: false });
+        v.set_pane(Pane::Translate);
+        for engine in TranslationEngine::ALL {
+            click(&mut v, engine_center(engine));
+            assert_eq!(v.state.engine, engine);
+            assert_eq!(v.fields().is_empty(), engine != TranslationEngine::Llm);
+            assert!(v.drain_effects().contains(&SettingsEffect::SetEngine(engine)));
+        }
+    }
+
+    #[test]
+    fn optional_shortcuts_can_be_assigned_and_cleared() {
+        for target in [HotkeyTarget::PinClipboard, HotkeyTarget::Scan, HotkeyTarget::TogglePins] {
+            let mut v = SettingsView::new(state(), Theme { dark: false });
+            let at = center_of(&v, Hit::Recorder(target));
+            click(&mut v, at);
+            v.key_down(0x71, false, false, false, false);
+            assert!(v.drain_effects().contains(&SettingsEffect::SetOptional(target, Some(Shortcut::new(0x71, 0)))));
+            let clear = center_of(&v, Hit::Clear(target));
+            click(&mut v, clear);
+            assert!(v.drain_effects().contains(&SettingsEffect::SetOptional(target, None)));
+        }
     }
 
     #[test]

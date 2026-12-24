@@ -254,6 +254,10 @@ fn overlay() -> Option<HWND> {
 /// Presses the capture shortcut the user configured (it may not be the default).
 fn start_capture() {
     use crate::kit::settings::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
+    if std::env::args().nth(3).as_deref() != Some("demo") {
+        chord(&[VK_MENU.0, VK_SHIFT.0], 0x41);
+        return;
+    }
     let path = crate::app_paths::settings_file();
     let sc = std::fs::read(path)
         .ok()
@@ -285,14 +289,29 @@ fn answer_dialog(title: &str, button: MESSAGEBOX_RESULT) -> bool {
 static IMAGE: &[u8] = include_bytes!("../../tests/data/mixed.png");
 
 unsafe extern "system" fn image_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_APP + 75 {
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, wp.0 as isize);
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+        }
+        return LRESULT(0);
+    }
     if msg == WM_PAINT {
         let mut ps = PAINTSTRUCT::default();
         let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-        if let Ok(img) = crate::kit::image::RgbaImage::decode_png(IMAGE) {
-            if let Some(mut pix) = tiny_skia::Pixmap::new(img.width, img.height) {
-                pix.data_mut().copy_from_slice(&img.data);
-                util::blit(hdc, 0, 0, &pix);
-            }
+        let mode = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+        let bytes: &[u8] = match mode {
+            1 => include_bytes!("../../tests/data/qr.png"),
+            2 => include_bytes!("../../tests/data/barcode.png"),
+            _ => IMAGE,
+        };
+        if mode != 0 {
+            let mut white = tiny_skia::Pixmap::new(1400, 560).unwrap();
+            white.fill(tiny_skia::Color::WHITE);
+            util::blit(hdc, 0, 0, &white);
+        }
+        if let Ok(pix) = tiny_skia::Pixmap::decode_png(bytes) {
+            util::blit(hdc, 0, 0, &pix);
         }
         unsafe {
             let _ = EndPaint(hwnd, &ps);
@@ -327,14 +346,57 @@ pub fn run(out: &Path) -> i32 {
     let mut run = Run { out: out.to_path_buf(), frames: Vec::new(), log, failed: 0, width, height };
     run.info(&format!("screen {width}x{height}, dpi {}", unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() }));
 
+    // Exercise the shipped executable with an isolated roaming profile. Never replace a user's API key.
+    let demo_mode = only.as_deref() == Some("demo");
+    if !demo_mode && find(w!("ShotlateApp"), PCWSTR::null()).is_some() {
+        run.check(false, "quit the running Shotlate before starting an isolated test");
+        return 1;
+    }
+    let profile = out.canonicalize().unwrap_or_else(|_| out.to_owned()).join(format!("profile-{}", std::process::id()));
+    let mut child = None;
     // 1. The app: start it if it isn't running, and answer the first-launch question (download the models).
     if find(w!("ShotlateApp"), PCWSTR::null()).is_none() {
         let exe = std::env::current_exe().unwrap_or_default();
         // No inherited output handles: the scheduled task running this would otherwise stay "running" while the app lives.
         let null = std::process::Stdio::null;
-        let _ = std::process::Command::new(exe).env("SHOTLATE_TRACE", "1").stdin(null()).stdout(null()).stderr(null()).spawn();
+        let mut cmd = std::process::Command::new(exe);
+        if !demo_mode {
+            if std::fs::create_dir(&profile).is_err() {
+                run.check(false, "create isolated profile");
+                return 1;
+            }
+            if only.as_deref() == Some("pin-local") {
+                if let Err(e) = local_translation(&profile) {
+                    run.check(false, &format!("prepare local translation service: {e}"));
+                    return 1;
+                }
+                cmd.env("DEEPSEEK_API_KEY", "local-self-check");
+            }
+            if only.as_deref() == Some("pin-live") {
+                if let Some(name) = std::env::args().nth(4) {
+                    let engine = match name.as_str() {
+                        "bilibili" | "free" | "google" | "bing" => name,
+                        _ => { run.check(false, "unknown live translation engine"); return 1; }
+                    };
+                    let dir = profile.join("Shotlate");
+                    let config = serde_json::json!({ "translationEngine": engine });
+                    if std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join("settings.json"), config.to_string())).is_err() {
+                        run.check(false, "save live translation test settings");
+                        return 1;
+                    }
+                }
+            }
+            cmd.env("APPDATA", &profile);
+        }
+        child = cmd.env("SHOTLATE_TRACE", "1").stdin(null()).stdout(null()).stderr(null()).spawn().ok();
     }
-    run.check(wait_for(15_000, || find(w!("ShotlateApp"), PCWSTR::null()).is_some()), "app starts and creates its window");
+    let launched = wait_for(15_000, || find(w!("ShotlateApp"), PCWSTR::null()).is_some_and(|h| {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)); }
+        demo_mode || child.as_ref().is_some_and(|c| c.id() == pid)
+    }));
+    run.check(launched, "app starts and creates its window");
+    if !launched { return 1; }
     sleep(1500);
     run.shot("00-started");
     if wait_for(5_000, || answer_dialog("欢迎使用 Shotlate", IDYES)) {
@@ -459,7 +521,7 @@ pub fn run(out: &Path) -> i32 {
     run.shot("09-saved");
 
     }
-    if want("ocr") || want("pin") || want("translate") {
+    if want("ocr") || want("pin") || want("translate") || want("parity") || want("pin-live") || want("pin-local") || want("gif") {
         show_image_window(ix, iy);
         sleep(1500);
     }
@@ -483,8 +545,9 @@ pub fn run(out: &Path) -> i32 {
     sleep(300);
     run.shot("10-ocr");
     run.check(ocr_text.contains("quick brown fox") && ocr_text.contains("截图"), "X recognizes the text into the OCR panel");
-    run.info(&format!("OCR text: {}", ocr_text.replace("\r\n", " | ")));
-    key(VK_ESCAPE.0);
+    key(0x43);
+    run.check(wait_for(2000, || clipboard_text().is_some_and(|s| s.contains("quick brown fox"))) &&
+        overlay().is_some() && overlay_edit_texts().is_empty(), "C copies the OCR panel, closes it and keeps the selection");
     key(VK_ESCAPE.0);
     wait_for(2_000, || overlay().is_none());
 
@@ -539,6 +602,9 @@ pub fn run(out: &Path) -> i32 {
     }
 
     }
+    if want("parity") { parity_test(&mut run, ix, iy); }
+    if only.as_deref() == Some("gif") { gif_test(&mut run, ix, iy); }
+    if matches!(only.as_deref(), Some("pin-live" | "pin-local")) { pin_live(&mut run, ix, iy); }
     if want("settings") {
     // 6. Settings: every pane, clicked in the menu; then 测试连接 with a wrong key (kept for step 7).
     // The topmost test image would cover the settings; hide it until step 7.
@@ -574,7 +640,7 @@ pub fn run(out: &Path) -> i32 {
         }
         let (x, y) = at(sidebar_center(2));
         click(&run, x, y);
-        let (x, y) = at(engine_center(true));
+        let (x, y) = at(engine_center(crate::kit::translator::TranslationEngine::Llm));
         click(&run, x, y);
         let (x, y) = at(api_key_center());
         click(&run, x, y);
@@ -612,11 +678,16 @@ pub fn run(out: &Path) -> i32 {
     key(VK_ESCAPE.0);
     wait_for(2_000, || overlay().is_none());
 
-    // Leave no fake key behind.
-    let _ = std::fs::remove_file(crate::app_paths::api_key_file());
-
+    }
+    if let Some(img) = find(w!("ShotlateE2EImage"), PCWSTR::null()) {
+        unsafe { let _ = ShowWindow(img, SW_HIDE); }
     }
     if want("scroll") { scroll_test(&mut run); }
+    if let Some(app) = find(w!("ShotlateApp"), PCWSTR::null()) {
+        unsafe { let _ = PostMessageW(Some(app), WM_CLOSE, WPARAM(0), LPARAM(0)); }
+    }
+    run.check(wait_for(5000, || child.as_mut().is_some_and(|c| c.try_wait().ok().flatten().is_some())), "isolated app exits cleanly");
+    let _ = std::fs::remove_file(profile.join("Shotlate").join("api-key"));
     run.line(&format!("DONE {} failed", run.failed));
     if run.failed > 0 { 1 } else { 0 }
 }
@@ -667,7 +738,9 @@ unsafe extern "system" fn scroll_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         use crate::kit::{color::Color, geom::{Point, Rect}};
         use crate::render::{canvas::Canvas, text::Weight};
         let mut ps = PAINTSTRUCT::default(); let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-        if let Some(mut pix) = tiny_skia::Pixmap::new(560, 500) {
+        // Paint the whole test region, including the strip behind the overlapping controller.
+        if let Some(mut pix) = tiny_skia::Pixmap::new(920, 500) {
+            pix.fill(tiny_skia::Color::from_rgba8(217, 230, 245, 255));
             let offset = SCROLL_Y.with(|s| s.get());
             let mut c = Canvas::new(pix.as_mut(), tiny_skia::Transform::identity());
             c.fill_rect(&Rect::new(0.0, 0.0, 560.0, 500.0), Color::white(1.0));
@@ -692,18 +765,20 @@ unsafe extern "system" fn scroll_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 fn scroll_test(run: &mut Run) {
+    // Keep controls above the taskbar and notification flyouts on the 1024 × 768 VM.
+    const TOP: i32 = 18;
     std::thread::spawn(move || unsafe {
         let class = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(scroll_proc), lpszClassName: w!("ShotlateScrollDemo"),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
         RegisterClassExW(&class);
-        let Ok(hwnd) = CreateWindowExW(WS_EX_TOPMOST, w!("ShotlateScrollDemo"), w!("长截图演示"), WS_POPUP | WS_VISIBLE, 30, 90, 560, 500, None, None, None, None) else { return };
+        let Ok(hwnd) = CreateWindowExW(WS_EX_TOPMOST, w!("ShotlateScrollDemo"), w!("长截图演示"), WS_POPUP | WS_VISIBLE, 30, TOP, 560, 500, None, None, None, None) else { return };
         let _ = SetForegroundWindow(hwnd);
         let mut msg = MSG::default(); while GetMessageW(&mut msg, None, 0, 0).as_bool() { let _ = TranslateMessage(&msg); DispatchMessageW(&msg); }
     });
     run.check(wait_for(5000, || find(w!("ShotlateScrollDemo"), PCWSTR::null()).is_some()), "scroll demo opens");
     let capture = |run: &Run| {
         start_capture(); wait_for(5000, || overlay().is_some()); sleep(300);
-        drag(run, (30, 90), (590, 590)); key(0x53);
+        drag(run, (30, TOP), (590, TOP + 500)); key(0x53);
         wait_for(5000, || find(w!("ShotlateScroll"), w!("Shotlate 长截图")).is_some()); sleep(400);
     };
     let state = || find(w!("ShotlateScroll"), w!("Shotlate 长截图")).map(|h| unsafe { SendMessageW(h, crate::win::scroll::TEST_STATE, Some(WPARAM(0)), Some(LPARAM(0))).0 }).unwrap_or(0);
@@ -714,8 +789,18 @@ fn scroll_test(run: &mut Run) {
             let center = crate::ui::scroll_view::buttons(r.right as f32 / scale, r.bottom as f32 / scale, finished)[index].0.center();
             let mut p = windows::Win32::Foundation::POINT { x: (center.x * scale) as i32, y: (center.y * scale) as i32 };
             unsafe { let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut p); }
-            click(run, p.x, p.y);
+            let on_panel = || unsafe { WindowFromPoint(p) == hwnd };
+            if wait_for(1500, on_panel) {
+                click(run, p.x, p.y);
+            } else if finished && index == 3 {
+                // A notification may cover only the bottom-right close button.
+                unsafe { let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)); }
+            }
         }
+    };
+    let result_ready = || {
+        let Some(hwnd) = find(w!("ShotlateScroll"), PCWSTR::null()) else { return false };
+        unsafe { GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0 && GetForegroundWindow() == hwnd }
     };
     capture(run); move_to(run, 250, 300);
     for _ in 0..6 {
@@ -723,11 +808,17 @@ fn scroll_test(run: &mut Run) {
         input.Anonymous.mi.mouseData = (-120i32) as u32; send(&[input]); sleep(450);
     }
     run.check(state() / 2 > 700, "manual scrolling appends real desktop frames");
-    run.shot("16-scroll-manual"); button(run, 1, false); sleep(1200);
-    run.shot("17-scroll-result"); button(run, 0, true); sleep(300);
+    run.shot("16-scroll-manual"); button(run, 1, false);
+    run.check(wait_for(4000, result_ready), "manual result window accepts keyboard commands");
+    run.info(&format!("scroll result foreground: {}", class_of(unsafe { GetForegroundWindow() })));
+    run.shot("17-scroll-result"); if result_ready() { key(0x43); sleep(300); }
     run.check(clipboard_image_size().is_some_and(|(w, h)| w == 560 && h > 700), "finished long screenshot copies at full resolution");
     if let Some((w, h)) = clipboard_image_size() { run.info(&format!("long clipboard {w}x{h}")); }
-    button(run, 1, true); sleep(300); button(run, 2, true); sleep(300);
+    let count = || std::fs::read_dir(super::app::downloads_dir()).map(|d| d.count()).unwrap_or(0);
+    let before = count();
+    if result_ready() { key(0x53); }
+    run.check(wait_for(3000, || count() > before), "S saves the long screenshot");
+    if result_ready() { key(0x54); sleep(300); }
     run.check(find(w!("ShotlatePin"), PCWSTR::null()).is_some(), "long screenshot can be pinned");
     if let Some(p) = find(w!("ShotlatePin"), PCWSTR::null()) { unsafe { let _ = PostMessageW(Some(p), WM_CLOSE, WPARAM(0), LPARAM(0)); } }
     button(run, 3, true); sleep(300);
@@ -740,19 +831,39 @@ fn scroll_test(run: &mut Run) {
     for _ in 0..65 { sleep(250); run.frame(0.25); if state() / 2 > 2100 && state() % 2 == 0 { break; } }
     run.shot("18-scroll-auto");
     run.check(state() / 2 > 2100 && state() % 2 == 0, "automatic scrolling reaches the bottom and finishes");
-    button(run, 0, true); sleep(300);
+    if wait_for(3000, result_ready) { key(VK_RETURN.0); sleep(300); }
     run.check(clipboard_image_size().is_some_and(|(_, h)| h >= 2200), "automatic result has the full page");
     if let Some(image) = clipboard_image() {
         if let Ok(bytes) = image.encode_png() { let _ = std::fs::write(run.out.join("scroll-long.png"), bytes); }
     }
     button(run, 3, true);
-    let wide_rect = windows::Win32::Foundation::RECT { left: 30, top: 90, right: 950, bottom: 590 };
+    let wide_rect = windows::Win32::Foundation::RECT { left: 30, top: TOP, right: 950, bottom: TOP + 500 };
+    if let Some(target) = find(w!("ShotlateScrollDemo"), PCWSTR::null()) {
+        unsafe {
+            let _ = SetWindowPos(target, Some(HWND_TOPMOST), 30, TOP, 920, 500, SWP_SHOWWINDOW);
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(target), None, false);
+            let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+        }
+    }
+    wait_for(2500, || find(w!("ShotlateHud"), PCWSTR::null()).is_none());
+    sleep(350);
     let baseline = screen::grab(&wide_rect).map(|p| crate::kit::image::RgbaImage { width: p.width(), height: p.height(), data: p.take() });
     start_capture(); wait_for(5000, || overlay().is_some()); sleep(300);
-    drag(run, (30, 90), (950, 590)); key(0x53);
+    drag(run, (30, TOP), (950, TOP + 500)); key(0x53);
     run.check(wait_for(5000, || state() / 2 == 500), "wide region starts with the panel inside the region");
-    run.shot("19-scroll-wide"); button(run, 1, false); sleep(1000); button(run, 0, true); sleep(300);
-    run.check(clipboard_image() == baseline, "overlapping control panel is excluded from captured pixels");
+    run.shot("19-scroll-wide"); button(run, 1, false);
+    run.check(wait_for(4000, result_ready), "wide result opens");
+    button(run, 0, true); sleep(300);
+    let actual = clipboard_image();
+    if actual != baseline {
+        for (name, image) in [("wide-expected.png", &baseline), ("wide-actual.png", &actual)] {
+            if let Some(bytes) = image.as_ref().and_then(|i| i.encode_png().ok()) {
+                let _ = std::fs::write(run.out.join(name), bytes);
+            }
+        }
+        run.info(&format!("wide region image size: {:?}", clipboard_image_size()));
+    }
+    run.check(actual.is_some() && actual == baseline, "overlapping control panel is excluded from captured pixels");
     button(run, 3, true);
     if let Some(target) = find(w!("ShotlateScrollDemo"), PCWSTR::null()) { unsafe { let _ = PostMessageW(Some(target), WM_CLOSE, WPARAM(0), LPARAM(0)); } }
 }
@@ -922,4 +1033,288 @@ fn overlay_edit_texts() -> Vec<String> {
         after = Some(h);
     }
     texts
+}
+
+fn fixture(mode: usize) {
+    if let Some(img) = find(w!("ShotlateE2EImage"), PCWSTR::null()) {
+        unsafe { let _ = PostMessageW(Some(img), WM_APP + 75, WPARAM(mode), LPARAM(0)); }
+        sleep(380);
+    }
+}
+
+fn tray(run: &Run, row: usize, submenu: bool) {
+    let Some(app) = find(w!("ShotlateApp"), PCWSTR::null()) else { return };
+    move_to(run, 70, 70);
+    unsafe { let _ = PostMessageW(Some(app), WM_APP + 2, WPARAM(0), LPARAM(WM_CONTEXTMENU as isize)); }
+    let popup = || find(w!("#32768"), PCWSTR::null());
+    if !wait_for(2500, || popup().is_some()) { return; }
+    let center = |menu: HWND, index: usize| -> Option<(i32, i32)> {
+        let mut rect = windows::Win32::Foundation::RECT::default();
+        unsafe {
+            let hmenu = HMENU(SendMessageW(menu, MN_GETHMENU, None, None).0 as *mut _);
+            GetMenuItemRect(None, hmenu, index as u32, &mut rect).ok()?;
+        }
+        Some(((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2))
+    };
+    let Some(parent) = popup() else { return };
+    let Some((x,y)) = center(parent, row) else { key(VK_ESCAPE.0); return };
+    if submenu {
+        move_to(run, x, y);
+        if !wait_for(2500, || popup().is_some_and(|h| h != parent)) { key(VK_ESCAPE.0); return; }
+        if let Some((x,y)) = popup().and_then(|h| center(h, 0)) { click(run, x, y); }
+    } else {
+        click(run, x, y);
+    }
+    wait_for(1500, || popup().is_none());
+}
+
+fn select_region(run: &Run, a: (i32, i32), b: (i32, i32)) -> bool {
+    start_capture();
+    if !wait_for(5000, || overlay().is_some()) { return false; }
+    sleep(350);
+    drag(run, a, b);
+    true
+}
+
+fn pin_live(run: &mut Run, x: i32, y: i32) {
+    if !select_region(run, (x + 12, y + 132), (x + 640, y + 192)) {
+        run.check(false, "open capture to translate the fixture");
+        return;
+    }
+    key(0x54);
+    let pin = || find(w!("ShotlatePin"), PCWSTR::null());
+    run.check(wait_for(3000, || pin().is_some()), "pin the English fixture");
+    chord(&[VK_CONTROL.0], 0x43);
+    let original = clipboard_image();
+    key(0x59);
+    let translated = wait_for(65000, || {
+        sleep(900);
+        chord(&[VK_CONTROL.0], 0x43);
+        clipboard_image().is_some_and(|i| Some(i) != original)
+    });
+    run.check(original.is_some() && translated, "Y translates the pin via the configured service");
+    run.shot("pin-translated");
+    if translated {
+        key(0x59);
+        chord(&[VK_CONTROL.0], 0x43);
+        run.check(clipboard_image() == original, "Y restores the original pin pixels");
+    }
+    key(VK_ESCAPE.0);
+}
+
+fn parity_test(run: &mut Run, x: i32, y: i32) {
+    if !select_region(run, (x + 5, y + 5), (x + 705, y + 345)) {
+        run.check(false, "open capture for redaction");
+        return;
+    }
+    key(0x34);
+    drag(run, (x + 16, y + 132), (x + 690, y + 185));
+    key(0x58);
+    let ocr = wait_for(30000, || overlay_edit_texts().iter().any(|t| t.contains("截图")));
+    run.shot("20-redacted-ocr");
+    key(0x43);
+    run.check(ocr && clipboard_text().is_some_and(|s| s.contains("截图") && !s.contains("quick")), "redacted text is absent from the copied OCR result");
+    chord(&[VK_CONTROL.0], 0x43);
+    wait_for(3000, || overlay().is_none());
+    let original = clipboard_image();
+    run.check(original.as_ref().is_some_and(|i| i.width == 700 && i.height == 340 &&
+        (20..670).all(|x| i.pixel(x, 150) == i.pixel(20, 150)) && i.pixel(20, 150)[0] > i.pixel(20, 150)[1]),
+        "the exported mask is a solid opaque rectangle");
+    chord(&[VK_MENU.0, VK_SHIFT.0], 0x56);
+    let pin = || find(w!("ShotlatePin"), PCWSTR::null());
+    run.check(wait_for(5000, || pin().is_some()), "Alt+Shift+V creates a clipboard pin");
+    if let Some(hwnd) = pin() {
+        let mut r = windows::Win32::Foundation::RECT::default();
+        unsafe { let _ = SetForegroundWindow(hwnd); let _ = GetWindowRect(hwnd, &mut r); }
+        key(VK_SPACE.0);
+        run.check(wait_for(4000, || overlay().is_some()), "Space opens the pin editor");
+        sleep(450);
+        key(0x34);
+        drag(run, (r.left + 16, r.top + 10), (r.left + 260, r.top + 56));
+        run.shot("21-pin-editor");
+        key(VK_RETURN.0);
+        run.check(wait_for(4000, || overlay().is_none() && unsafe { IsWindowVisible(hwnd).as_bool() }), "Enter restores the existing pin");
+        chord(&[VK_CONTROL.0], 0x43);
+        let edited = clipboard_image();
+        run.check(edited != original && edited.as_ref().is_some_and(|i| i.width == 700 && i.height == 340 &&
+            i.pixel(50, 30) == i.pixel(50, 150)), "pin edit applies at original resolution");
+        key(VK_SPACE.0);
+        if wait_for(3500, || overlay().is_some()) {
+            sleep(350);
+            key(0x31);
+            drag(run, (r.left + 110, r.top + 120), (r.left + 260, r.top + 230));
+            for _ in 0..4 { if overlay().is_some() { key(VK_ESCAPE.0); } }
+            chord(&[VK_CONTROL.0], 0x43);
+            run.check(edited == clipboard_image(), "Esc discards pin edits");
+        } else { run.check(false, "reopen pin editor"); }
+        unsafe { let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)); }
+        wait_for(3000, || pin().is_none());
+    }
+    file_pins(run);
+    for (mode, expected) in [(1, "Shotlate screen scan"), (2, "SHOTLATE123")] {
+        fixture(mode);
+        tray(run, 2, false);
+        let copied = wait_for(10000, || clipboard_text().is_some_and(|text| text.contains(expected)));
+        run.check(copied, if mode == 1 { "tray scanner copies the QR payload" } else { "tray scanner copies Code 128" });
+        run.shot(&format!("22-scan-{mode}"));
+    }
+    fixture(0);
+    tray(run, 1, true);
+    sleep(600);
+    run.shot("23-countdown");
+    tray(run, 1, false);
+    sleep(3100);
+    run.check(overlay().is_none() && find(w!("ShotlateHud"), PCWSTR::null()).is_none(), "cancel a delayed capture");
+    if overlay().is_some() { key(VK_ESCAPE.0); }
+    tray(run, 1, true);
+    let started = Instant::now();
+    let open = wait_for(6500, || overlay().is_some());
+    run.check(open && started.elapsed() >= Duration::from_millis(2400), "3-second delayed capture opens after the countdown");
+    if open { key(VK_ESCAPE.0); }
+    gif_test(run, x, y);
+}
+
+fn file_pins(run: &mut Run) {
+    use super::clipboard;
+    use windows::Win32::System::Ole::CF_HDROP;
+    let Ok(dir) = std::path::absolute(&run.out) else { run.check(false, "file pin folder"); return };
+    let paths = [dir.join("qr.png"), dir.join("barcode.png")];
+    let data = clipboard::file_drop(&[&paths[0], &paths[1]]);
+    let app = find(w!("ShotlateE2EImage"), PCWSTR::null());
+    if std::fs::write(&paths[0], include_bytes!("../../tests/data/qr.png")).is_err() ||
+        std::fs::write(&paths[1], include_bytes!("../../tests/data/barcode.png")).is_err() || !clipboard::open(app) {
+        run.check(false, "prepare Explorer file drop");
+        return;
+    }
+    let ok = unsafe {
+        let _ = windows::Win32::System::DataExchange::EmptyClipboard();
+        let ok = clipboard::put(CF_HDROP.0 as u32, &data);
+        let _ = CloseClipboard();
+        ok
+    };
+    chord(&[VK_MENU.0, VK_SHIFT.0], 0x56);
+    let two = wait_for(5000, || {
+        let Some(first) = find(w!("ShotlatePin"), PCWSTR::null()) else { return false };
+        unsafe { FindWindowExW(None, Some(first), w!("ShotlatePin"), PCWSTR::null()).is_ok() }
+    });
+    run.check(ok && two, "Alt+Shift+V pins both Explorer image files");
+    run.shot("21b-file-pins");
+    for _ in 0..2 {
+        if let Some(p) = find(w!("ShotlatePin"), PCWSTR::null()) {
+            unsafe { let _ = PostMessageW(Some(p), WM_CLOSE, WPARAM(0), LPARAM(0)); }
+            wait_for(1500, || find(w!("ShotlatePin"), PCWSTR::null()) != Some(p));
+        }
+    }
+}
+
+fn gif_test(run: &mut Run, x: i32, y: i32) {
+    let panel = || find(w!("ShotlateGifPanel"), PCWSTR::null());
+    let result = || find(w!("ShotlateGifResult"), PCWSTR::null());
+    for attempt in 0..4 {
+        if !select_region(run, (x + 5, y + 5), (x + 405, y + 245)) {
+            run.check(false, "open GIF selection");
+            return;
+        }
+        key(0x47);
+        if !wait_for(4000, || panel().is_some()) {
+            run.check(false, "G opens the GIF recorder");
+            return;
+        }
+        sleep(450);
+        fixture(1);
+        run.shot(&format!("24-record-{attempt}"));
+        fixture(0);
+        if attempt == 0 { start_capture(); }
+        else if attempt == 1 {
+            if let Some(app) = find(w!("ShotlateApp"), PCWSTR::null()) {
+                unsafe { let _ = PostMessageW(Some(app), WM_APP + 2, WPARAM(0), LPARAM(WM_LBUTTONUP as isize)); }
+            }
+        } else if let Some(h) = panel() {
+            let mut r = windows::Win32::Foundation::RECT::default();
+            unsafe { let _ = GetWindowRect(h, &mut r); }
+            click(run, r.right - if attempt == 2 { 42 } else { 108 }, (r.top + r.bottom) / 2);
+        }
+        if attempt == 3 {
+            run.check(wait_for(4000, || panel().is_none()) && result().is_none(), "cancel recording without a result");
+            break;
+        }
+        let ok = wait_for(6000, || panel().is_none() && result().is_some());
+        run.check(ok, ["capture hotkey stops GIF", "tray icon stops GIF", "panel stops GIF"][attempt]);
+        if !ok { return; }
+        sleep(400);
+        let foreground = unsafe { GetForegroundWindow() };
+        run.info(&format!("GIF result foreground: {}", class_of(foreground)));
+        run.shot(&format!("25-gif-result-{attempt}"));
+        if attempt == 0 {
+            key(0x43);
+            let format = unsafe { windows::Win32::System::DataExchange::RegisterClipboardFormatW(w!("GIF")) };
+            let copied = wait_for(4000, || result().is_none() && unsafe { IsClipboardFormatAvailable(format).is_ok() });
+            run.check(copied && unsafe { IsClipboardFormatAvailable(windows::Win32::System::Ole::CF_HDROP.0 as u32).is_ok() }, "C copies GIF data and a file reference");
+        } else if attempt == 1 {
+            let files = || std::fs::read_dir(super::app::downloads_dir()).into_iter().flatten().flatten()
+                .map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "gif")).collect::<Vec<_>>();
+            let before = files();
+            key(0x53);
+            let closed = wait_for(5000, || result().is_none());
+            let path = files().into_iter().find(|p| !before.contains(p));
+            let valid = path.and_then(|path| {
+                let bytes = std::fs::read(path).ok()?;
+                let mut decoder = gif::DecodeOptions::new().read_info(&bytes[..]).ok()?;
+                let mut frames = 0;
+                let mut total = 0;
+                while let Some(frame) = decoder.read_next_frame().ok()? { frames += 1; total += frame.delay as u32; }
+                let _ = std::fs::write(run.out.join("recording.gif"), &bytes);
+                Some(frames >= 3 && total >= 75 && decoder.width() == 400 && decoder.height() == 240)
+            });
+            run.check(closed && valid == Some(true), "S saves a decodable animated GIF with multiple timed frames");
+        } else {
+            key(VK_ESCAPE.0);
+            run.check(wait_for(3000, || result().is_none()), "Esc dismisses the GIF preview");
+        }
+        sleep(450);
+    }
+}
+
+/// A loopback OpenAI-compatible endpoint makes the desktop OCR → translation → pin path reproducible.
+fn local_translation(profile: &Path) -> std::io::Result<()> {
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::TcpListener;
+    use crate::kit::{settings::Settings, translator::TranslationEngine};
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let settings = Settings {
+        translation_engine: Some(TranslationEngine::Llm),
+        base_url: format!("http://{}", listener.local_addr()?),
+        ..Settings::default()
+    };
+    let dir = profile.join("Shotlate");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("settings.json"), serde_json::to_vec(&settings)?)?;
+    let fixture = super::secret::protect(b"local-self-check").ok_or_else(|| std::io::Error::other("DPAPI unavailable"))?;
+    std::fs::write(dir.join("api-key"), fixture)?;
+    std::thread::spawn(move || -> std::io::Result<()> {
+        let (mut socket, _) = listener.accept()?;
+        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut reader = BufReader::new(&socket);
+        let mut len = 0;
+        for line in reader.by_ref().take(16384).lines() {
+            let line = line?;
+            if line.is_empty() { break; }
+            if let Some(size) = line.to_lowercase().strip_prefix("content-length:") {
+                len = size.trim().parse::<usize>().unwrap_or(0).min(64 * 1024);
+            }
+        }
+        let mut bytes = vec![0; len];
+        reader.read_exact(&mut bytes)?;
+        let request: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let text = request["messages"][1]["content"].as_str().unwrap_or("");
+        if !text.contains("quick brown fox") { return Err(std::io::Error::other("fixture missing from request")); }
+        let items: serde_json::Value = serde_json::from_str(text)?;
+        let replies = items["items"].as_array().into_iter().flatten().map(|i| {
+            serde_json::json!({"id":i["id"], "t":"敏捷的棕色狐狸跳过了懒狗。"})
+        }).collect::<Vec<_>>();
+        let content = serde_json::json!({"items":replies}).to_string();
+        let body = serde_json::json!({"choices":[{"message":{"content":content}}]}).to_string();
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    });
+    Ok(())
 }

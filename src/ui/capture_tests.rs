@@ -395,3 +395,119 @@ fn ime_composition_shows_at_the_caret_until_committed() {
         s => panic!("{s:?}"),
     }
 }
+
+#[test]
+fn redactions_follow_ocr_translation_export_and_undo() {
+    let mut v = selected();
+    let at = Point::new(200.0, 180.0);
+    v.key_down(Key::Char('x'), Mods::NONE);
+    v.drain_effects();
+    v.recognition_finished(Ok(vec![("Private".into(), Rect::new(105.0, 85.0, 40.0, 15.0))]));
+    v.key_down(Key::Char('4'), Mods::NONE);
+    drag(&mut v, at, at.offset(80.0, 40.0));
+    assert!(v.ocr_text().is_none());
+    assert!(matches!(v.items[0].shape, Shape::MosaicRect(_)));
+    v.apply_custom_color(Color::rgba(0.0, 0.0, 0.0, 0.25));
+    assert_eq!(v.export_image().unwrap().pixel(110, 90), [0, 0, 0, 255]);
+    v.key_down(Key::Char('y'), Mods::NONE);
+    let effects = v.drain_effects();
+    assert!(!effects.iter().any(|e| matches!(e, Effect::Translate(_))));
+    assert!(effects.iter().any(|e| matches!(e, Effect::Recognize(i) if i.pixel(110, 90) == [0, 0, 0, 255])));
+    v.undo();
+    v.recognition_finished(Ok(vec![("Outdated".into(), Rect::new(5.0, 5.0, 45.0, 15.0))]));
+    assert!(!v.drain_effects().iter().any(|e| matches!(e, Effect::Translate(_))));
+    assert!(v.busy.is_none());
+}
+
+#[test]
+fn mask_brush_hides_text_even_inside_lens() {
+    let mut v = selected();
+    let at = Point::new(200.0, 200.0);
+    v.set_tool(Some(Tool::Mosaic));
+    v.apply_style(StyleAction::MosaicMode(MosaicMode::Brush), false);
+    drag(&mut v, at.offset(-10.0, 0.0), at.offset(10.0, 0.0));
+    v.apply_custom_color(Color::black(1.0));
+    v.items.push(AnnotationItem { id: 99, shape: Shape::Magnifier {
+        source: at, target: at.offset(150.0, 0.0), radius: 25.0,
+    }, color: Color::white(1.0), size: 2.0, style: ItemStyle::default() });
+    let image = v.export_image().unwrap();
+    for x in [100, 250] {
+        assert_eq!(image.pixel(x, 100), [0, 0, 0, 255]);
+    }
+    assert_eq!(v.crop_selection().unwrap().pixel(100, 100), [0, 0, 0, 255]);
+    assert_eq!(selected().mosaic_mode, MosaicMode::Rect);
+}
+
+#[test]
+fn c_copies_edited_ocr_and_keeps_selection() {
+    let mut v = selected();
+    let rect = v.selection();
+    v.key_down(Key::Char('x'), Mods::NONE);
+    v.recognition_finished(Ok(vec![("Hello".into(), Rect::new(20.0, 20.0, 100.0, 30.0))]));
+    v.ocr_text_changed("Edited");
+    v.drain_effects();
+    v.key_down(Key::Char('c'), Mods::NONE);
+    assert!(matches!(v.drain_effects().as_slice(), [Effect::CopyOcrPanelText, Effect::OcrPanel(None)]));
+    assert_eq!(v.selection(), rect);
+    assert!(v.ocr_text().is_none());
+}
+
+#[test]
+fn fitted_pin_is_fixed_and_exports_original_resolution() {
+    let mut v = view();
+    v.start_pin_edit(screen(950, 1300), Point::new(800.0, 600.0));
+    let initial = v.selection().unwrap();
+    assert!(initial.height < 600.0);
+    v.key_down(Key::Right, Mods::NONE);
+    drag(&mut v, initial.center(), initial.center().offset(-50.0, -50.0));
+    assert_eq!(v.selection(), Some(initial));
+    for key in ['s', 'g'] { v.key_down(Key::Char(key), Mods::NONE); }
+    assert!(!v.drain_effects().iter().any(|e| matches!(e, Effect::StartGif(_) | Effect::StartScroll(_))));
+    v.key_down(Key::Enter, Mods::NONE);
+    assert!(v.drain_effects().iter().any(|e| matches!(e, Effect::Pin(i, _) if (i.width, i.height) == (950, 1300))));
+}
+
+#[test]
+fn gif_key_checks_the_selection_and_can_be_changed() {
+    let mut v = selected();
+    v.key_down(Key::Char('g'), Mods::NONE);
+    assert!(matches!(v.drain_effects().as_slice(), [Effect::StartGif(rect)] if *rect == v.selection));
+    toolbar::assign("j", "gif");
+    v.key_down(Key::Char('j'), Mods::NONE);
+    assert!(matches!(v.drain_effects().as_slice(), [Effect::StartGif(_)]));
+    let mut tiny = view();
+    drag(&mut tiny, Point::new(20.0, 20.0), Point::new(34.0, 34.0));
+    tiny.key_down(Key::Char('j'), Mods::NONE);
+    assert!(!tiny.drain_effects().iter().any(|e| matches!(e, Effect::StartGif(_))));
+}
+
+#[test]
+fn a_pending_translation_cannot_overwrite_a_new_redaction() {
+    let mut v = selected();
+    v.key_down(Key::Char('y'), Mods::NONE);
+    v.recognition_finished(Ok(vec![("Private text".into(), Rect::new(120.0, 100.0, 160.0, 32.0))]));
+    assert!(v.drain_effects().iter().any(|e| matches!(e, Effect::Translate(_))));
+    let old = v.input_revision;
+    v.key_down(Key::Char('4'), Mods::NONE);
+    drag(&mut v, Point::new(205.0, 190.0), Point::new(425.0, 250.0));
+    assert_ne!(old, v.input_revision);
+    assert!(v.busy.is_none());
+    v.translation_finished(Ok([(0, "过时的译文".to_owned())].into_iter().collect()));
+    assert!(v.visible_translation().is_empty());
+    v.key_down(Key::Char('x'), Mods::NONE);
+    assert!(v.drain_effects().iter().any(|e| matches!(e, Effect::Recognize(_))));
+}
+
+#[test]
+fn ocr_panel_leaves_toolbar_clickable_on_a_narrow_desktop() {
+    let mut v = CaptureView::new("narrow-ocr".into(), screen(1024, 768), Size::new(1024.0, 768.0),
+        vec![], Theme { dark: false }, true, true);
+    drag(&mut v, Point::new(160.0, 176.0), Point::new(840.0, 396.0));
+    v.key_down(Key::Char('7'), Mods::NONE);
+    v.key_down(Key::Char('x'), Mods::NONE);
+    v.recognition_finished(Ok(vec![("Hello".into(), Rect::new(20.0, 20.0, 80.0, 20.0))]));
+    let panel = Rect::from_origin_size(v.ocr_panel.as_ref().unwrap().origin, chrome::OCR_PANEL);
+    assert!(panel.intersection(&v.toolbar_frame().unwrap()).is_empty());
+    assert!(panel.intersection(&v.style_frame.unwrap().0).is_empty());
+    assert!(panel.y >= 4.0 && panel.max_y() <= v.bounds().max_y() - 4.0);
+}

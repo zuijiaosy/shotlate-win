@@ -19,12 +19,35 @@ pub fn panel_rect(region: Rect, monitor: Rect, scale: f32) -> Rect {
 }
 
 pub fn buttons(width: f32, height: f32, finished: bool) -> Vec<(Rect, &'static str)> {
-    let labels: &[&str] = if finished { &["复制", "保存", "贴图", "关闭"] } else { &["自动滚动", "完成", "取消"] };
+    let labels: &[&str] = if finished { &["复制 (C)", "保存 (S)", "贴图 (T)", "关闭"] } else { &["自动滚动", "完成", "取消"] };
     let w = (width - 24.0 - (labels.len() - 1) as f32 * 8.0) / labels.len() as f32;
     labels.iter().enumerate().map(|(i, &label)| (Rect::new(12.0 + i as f32 * (w + 8.0), height - 42.0, w, 30.0), label)).collect()
 }
 
-pub fn render(width: f32, height: f32, scale: f32, image: Option<&Pixmap>, status: &str, running: bool, finished: bool, offset: f32, dark: bool) -> Option<Pixmap> {
+#[derive(Clone, Copy, Debug)]
+pub struct Viewport {
+    pub zoom: f32,
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Default for Viewport {
+    fn default() -> Self { Self { zoom: 1.0, x: 0.0, y: 0.0 } }
+}
+
+impl Viewport {
+    /// Zoom around the visible center. Fit width at 100%, pan only where the image overflows.
+    pub fn adjust(&mut self, width: f32, height: f32, aspect: f32, factor: f32, dx: f32, dy: f32) {
+        let (w, h) = ((width - 24.0).max(1.0), (height - 144.0).max(1.0));
+        let zoom = (self.zoom * factor).clamp(0.1, 4.0);
+        let ratio = zoom / self.zoom;
+        self.x = (self.x * ratio + dx).clamp(-w * (zoom - 1.0).max(0.0) / 2.0, w * (zoom - 1.0).max(0.0) / 2.0);
+        self.y = ((self.y + h / 2.0) * ratio - h / 2.0 + dy).clamp(0.0, (w * zoom * aspect - h).max(0.0));
+        self.zoom = zoom;
+    }
+}
+
+pub fn render(width: f32, height: f32, scale: f32, image: Option<&Pixmap>, status: &str, running: bool, finished: bool, view: Viewport, dark: bool) -> Option<Pixmap> {
     let theme = Theme { dark };
     let mut pix = Pixmap::new((width * scale).round() as u32, (height * scale).round() as u32)?;
     let mut c = Canvas::new(pix.as_mut(), Transform::from_scale(scale, scale));
@@ -33,11 +56,11 @@ pub fn render(width: f32, height: f32, scale: f32, image: Option<&Pixmap>, statu
     let viewport = Rect::new(12.0, 44.0, width - 24.0, height - 144.0);
     c.fill_rect(&viewport, if dark { Color::gray(0.08, 1.0) } else { Color::gray(0.92, 1.0) });
     if let Some(image) = image {
-        let w = if finished { viewport.width } else { viewport.width.min(image.width() as f32 / scale) };
+        let w = if finished { viewport.width * view.zoom } else { viewport.width.min(image.width() as f32 / scale) };
         let h = w * image.height() as f32 / image.width() as f32;
         c.save();
         c.clip_rect(&viewport);
-        c.draw_image(image.as_ref(), &Rect::new(viewport.mid_x() - w / 2.0, viewport.y - offset, w, h), FilterQuality::Bilinear, 1.0);
+        c.draw_image(image.as_ref(), &Rect::new(viewport.mid_x() - w / 2.0 - view.x, viewport.y - view.y, w, h), FilterQuality::Bilinear, 1.0);
         c.restore();
     }
     let status_rect = Rect::new(14.0, height - 90.0, width - 28.0, 42.0);
@@ -54,6 +77,17 @@ pub fn render(width: f32, height: f32, scale: f32, image: Option<&Pixmap>, statu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn zoom_and_pan_stay_in_bounds() {
+        let mut v = Viewport::default();
+        v.adjust(524.0, 644.0, 2.0, 2.0, 0.0, 0.0);
+        assert_eq!((v.zoom, v.x, v.y), (2.0, 0.0, 250.0));
+        v.adjust(524.0, 644.0, 2.0, 1.0, 900.0, 3000.0);
+        assert_eq!((v.x, v.y), (250.0, 1500.0));
+        v.adjust(524.0, 644.0, 2.0, 0.01, 0.0, 0.0);
+        assert_eq!((v.zoom, v.x, v.y), (0.1, 0.0, 0.0));
+    }
+
     #[test] fn wide_regions_and_high_dpi_keep_panels_on_screen() {
         for (width, height, scale) in [(1024.0, 768.0, 1.0), (1920.0, 1080.0, 2.5), (1024.0, 768.0, 2.0)] {
             let monitor = Rect::new(-width, -height, width, height);
@@ -67,7 +101,7 @@ mod tests {
     }
     #[test] fn panels_fit_in_both_themes_and_scales() {
         for scale in [1.0, 1.5, 2.0] { for dark in [false, true] { for finished in [false, true] {
-            let p = render(260.0, 460.0, scale, None, "60,000 px · 已暂停", false, finished, 0.0, dark).unwrap();
+            let p = render(260.0, 460.0, scale, None, "60,000 px · 已暂停", false, finished, Viewport::default(), dark).unwrap();
             assert_eq!(p.width(), (260.0 * scale) as u32);
             assert!(buttons(260.0, 460.0, finished).iter().all(|(r, _)| r.max_x() <= 248.0 && r.max_y() <= 448.0));
         } } }

@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tiny_skia::{FilterQuality, Pixmap, Transform};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -23,9 +24,15 @@ use crate::ui::chrome;
 const CLASS: PCWSTR = w!("ShotlatePin");
 const FLASH_TIMER: usize = 1;
 
+static REVISIONS: AtomicU64 = AtomicU64::new(1);
+
 struct Pin {
     hwnd: HWND,
     image: RgbaImage,
+    revision: u64,
+    alternate: Option<RgbaImage>,
+    translated: bool,
+    translating: bool,
     pixels: Pixmap,
     zoom: f32,
     opacity: f32,
@@ -85,18 +92,14 @@ pub fn create(image: RgbaImage, origin: POINT) {
     if is_hiding_all() {
         toggle_hidden();
     }
-    let mut pixels = match Pixmap::new(image.width.max(1), image.height.max(1)) {
-        Some(p) => p,
-        None => return,
-    };
-    // Opaque screenshot pixels: straight and premultiplied RGBA are the same bytes.
-    let n = pixels.data().len().min(image.data.len());
-    pixels.data_mut()[..n].copy_from_slice(&image.data[..n]);
+    let Some(pixels) = image.pixmap() else { return };
+    let revision = REVISIONS.fetch_add(1, Ordering::Relaxed);
     let (w, h) = (image.width as i32, image.height as i32);
     let hwnd = unsafe {
         CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED, CLASS, w!("Shotlate 贴图"), WS_POPUP, origin.x, origin.y, w, h, None, None, None, None)
     };
     let Ok(hwnd) = hwnd else { return };
+    util::disable_ime(hwnd);
     unsafe {
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
     }
@@ -105,6 +108,10 @@ pub fn create(image: RgbaImage, origin: POINT) {
         p.pins.push(Pin {
             hwnd,
             image,
+            revision,
+            alternate: None,
+            translated: false,
+            translating: false,
             pixels,
             zoom: 1.0,
             opacity: 1.0,
@@ -121,7 +128,7 @@ pub fn create(image: RgbaImage, origin: POINT) {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
     }
-    prepare_text(hwnd, for_text);
+    prepare_text(hwnd, revision, for_text);
 }
 
 /// Fits a finished long screenshot into the monitor before the user zooms it.
@@ -135,7 +142,7 @@ pub fn create_fitted(image: RgbaImage, origin: POINT, max_width: f32, max_height
 
 /// Recognizes the pin's text in the background so it can be selected with the mouse, like on the Mac.
 /// Silently skipped without the recognition models.
-fn prepare_text(hwnd: HWND, image: RgbaImage) {
+fn prepare_text(hwnd: HWND, revision: u64, image: RgbaImage) {
     if !app::models_ready() {
         return;
     }
@@ -155,10 +162,100 @@ fn prepare_text(hwnd: HWND, image: RgbaImage) {
         .ok()
         .flatten();
         util::run_on_ui(move || {
-            util::trace(|| format!("pin text: {:?}", layout.as_ref().map(|l| l.lines.iter().map(|g| (g.text.clone(), g.rect)).collect::<Vec<_>>())));
-            with_pin(HWND(id as *mut _), |p| p.text = layout.filter(|l| !l.is_empty()));
+            with_pin(HWND(id as *mut _), |p| {
+                if p.revision == revision { p.text = layout.filter(|l| !l.is_empty()); }
+            });
         });
     });
+}
+
+pub fn restore_after_edit(hwnd: HWND) {
+    if !is_hiding_all() && with_pin(hwnd, |_| ()).is_some() {
+        unsafe { let _ = ShowWindow(hwnd, SW_SHOW); let _ = SetForegroundWindow(hwnd); }
+    }
+}
+
+fn annotate(hwnd: HWND) {
+    if let Some(pixels) = with_pin(hwnd, |p| p.pixels.clone()) {
+        super::overlay::edit_pin(hwnd, pixels, window_rect(hwnd));
+    }
+}
+
+pub fn replace_image(hwnd: HWND, image: RgbaImage) {
+    change_image(hwnd, image, false);
+}
+
+fn change_image(hwnd: HWND, image: RgbaImage, toggle: bool) {
+    let Some(pixels) = image.pixmap() else { return };
+    let revision = REVISIONS.fetch_add(1, Ordering::Relaxed);
+    let Some(for_text) = with_pin(hwnd, |p| {
+        let previous = std::mem::replace(&mut p.image, image);
+        p.alternate = toggle.then_some(previous);
+        p.translated = toggle && !p.translated;
+        p.translating = false;
+        p.pixels = pixels;
+        p.revision = revision;
+        p.text = None;
+        p.selection = None;
+        p.selecting = false;
+        p.image.clone()
+    }) else { return };
+    repaint(hwnd);
+    prepare_text(hwnd, revision, for_text);
+}
+
+fn toggle_translation(hwnd: HWND) {
+    if let Some(image) = with_pin(hwnd, |p| p.alternate.take()).flatten() {
+        change_image(hwnd, image, true);
+        return;
+    }
+    if !app::models_ready() { return app::offer_model_download(Some(hwnd)); }
+    let config = app::translation_config();
+    if config.engine == crate::kit::translator::TranslationEngine::Llm && config.api_key.is_empty() {
+        return flash(hwnd, "请先在设置里填写 API Key");
+    }
+    let Some((image, revision)) = with_pin(hwnd, |p| {
+        if p.translating { return None; }
+        p.translating = true;
+        Some((p.image.clone(), p.revision))
+    }).flatten() else { return };
+    flash(hwnd, "正在翻译…");
+    let id = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let result = util::guarded(|| translate_image(&image, &config)).and_then(|r| r);
+        util::run_on_ui(move || {
+            let hwnd = HWND(id as *mut _);
+            // Editing, closing or replacing this pin invalidates every outstanding callback.
+            if with_pin(hwnd, |p| {
+                if revision != p.revision { return false; }
+                p.translating = false;
+                true
+            }) != Some(true) { return; }
+            match result {
+                Ok(img) => {
+                    change_image(hwnd, img, true);
+                    flash(hwnd, "已翻译 · Y 切换原文");
+                }
+                Err(e) => hud::show(&format!("贴图翻译失败：{e}")),
+            }
+        });
+    });
+}
+
+fn translate_image(image: &RgbaImage, config: &crate::kit::translator::TranslationConfig) -> Result<RgbaImage, String> {
+    use crate::kit::{textblocks, translator};
+    let lines = app::recognize(image)?.into_iter().map(|line| textblocks::OcrLine { text: line.text, rect: line.rect }).collect::<Vec<_>>();
+    let blocks = textblocks::group(&lines).into_iter().filter(|b| textblocks::should_translate(&b.text())).collect::<Vec<_>>();
+    if blocks.is_empty() { return Err("没有找到需要翻译的外文".into()); }
+    let items = blocks.iter().map(|b| translator::Item { id: b.id, text: b.text() }).collect::<Vec<_>>();
+    let texts = app::translation_cache().translate(&items, config, |missing| translator::translate(missing, config)).map_err(|e| e.to_string())?;
+    let rect = Rect::new(0.0, 0.0, image.width as f32, image.height as f32);
+    let translated = crate::render::translation::layout(&blocks, &texts, image, &rect);
+    if translated.is_empty() { return Err("翻译服务没有返回译文".into()); }
+    let mut pixels = image.pixmap().ok_or("图片太大")?;
+    let mut canvas = Canvas::new(pixels.as_mut(), Transform::identity());
+    for b in translated { crate::render::content::draw_block(&mut canvas, &b); }
+    Ok(RgbaImage { width: image.width, height: image.height, data: pixels.take_demultiplied() })
 }
 
 /// A client point (window pixels) in picture pixels.
@@ -359,8 +456,10 @@ const MENU_COPY_TEXT: usize = 5;
 const MENU_SAVE: usize = 2;
 const MENU_CLOSE: usize = 3;
 const MENU_CLOSE_ALL: usize = 4;
+const MENU_EDIT: usize = 6;
+const MENU_TRANSLATE: usize = 7;
 const MENU_ZOOM: usize = 100;
-const MENU_OPACITY: usize = 200;
+const MENU_OPACITY: usize = 1000;
 
 fn show_menu(hwnd: HWND, at: POINT) {
     let (zoom, opacity) = with_pin(hwnd, |p| (p.zoom, p.opacity)).unwrap_or((1.0, 1.0));
@@ -379,6 +478,9 @@ fn show_menu(hwnd: HWND, at: POINT) {
         }
         add(menu, MENU_SAVE, "保存\tCtrl+S", false);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        add(menu, MENU_EDIT, "标注…\t空格", false);
+        let translated = with_pin(hwnd, |p| p.translated).unwrap_or(false);
+        add(menu, MENU_TRANSLATE, if translated { "显示原文\tY" } else { "翻译\tY" }, false);
         if let Ok(zoom_menu) = CreatePopupMenu() {
             for pct in [25, 50, 100, 150, 200, 300] {
                 add(zoom_menu, MENU_ZOOM + pct, &format!("{pct}%"), (zoom * 100.0 - pct as f32).abs() < 0.5);
@@ -403,9 +505,11 @@ fn show_menu(hwnd: HWND, at: POINT) {
             MENU_COPY => copy_image(hwnd),
             MENU_COPY_TEXT => copy_selected_text(hwnd),
             MENU_SAVE => save_image(hwnd),
+            MENU_EDIT => annotate(hwnd),
+            MENU_TRANSLATE => toggle_translation(hwnd),
             MENU_CLOSE => close(hwnd),
             MENU_CLOSE_ALL => close_all(),
-            c if (MENU_ZOOM..MENU_ZOOM + 100).contains(&c) => set_zoom(hwnd, (c - MENU_ZOOM) as f32 / 100.0, None, true),
+            c if (MENU_ZOOM..MENU_ZOOM + 801).contains(&c) => set_zoom(hwnd, (c - MENU_ZOOM) as f32 / 100.0, None, true),
             c if (MENU_OPACITY..MENU_OPACITY + 101).contains(&c) => set_opacity(hwnd, (c - MENU_OPACITY) as f32 / 100.0),
             _ => {}
         }
@@ -570,6 +674,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         close(hwnd);
                     }
                 }
+                0x20 if !ctrl && !shift => annotate(hwnd),
+                0x59 if !ctrl && !shift => toggle_translation(hwnd),
                 0x57 if ctrl => close(hwnd),
                 0x43 if ctrl => {
                     if selected_text(hwnd).is_some() { copy_selected_text(hwnd) } else { copy_image(hwnd) }

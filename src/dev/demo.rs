@@ -181,11 +181,9 @@ pub fn run(background: Option<&Path>, out: &Path, scale: f32) -> bool {
     drag_path(&mut v, &pts);
     save(&v, out, "06-arrow-pen");
 
-    // 6. Mosaic brush and blur rect, magnifier lens.
+    // 6. Redaction and magnifier.
     v.key_down(Key::Char('4'), Mods::NONE);
-    // Over the "Shotlate" row's text, so the pixelation shows.
-    let pts: Vec<Point> = (0..16).map(|i| Point::new(190.0 + i as f32 * 8.0, 352.0 + (i % 3) as f32 * 3.0)).collect();
-    drag_path(&mut v, &pts);
+    drag(&mut v, Point::new(190.0, 340.0), Point::new(310.0, 365.0), 6);
     v.key_down(Key::Char('5'), Mods::NONE);
     drag(&mut v, Point::new(700.0, 330.0), Point::new(730.0, 350.0), 5);
     save(&v, out, "07-mosaic-magnifier");
@@ -308,11 +306,15 @@ pub fn settings_frames(out: &Path) {
     use crate::ui::settings_view::{Models, Pane, SettingsState, SettingsView};
     for dark in [false, true] {
         let state = SettingsState {
-            engine: crate::kit::translator::TranslationEngine::Free,
+            engine: crate::kit::translator::TranslationEngine::Bilibili,
             api_key_present: false,
             capture: Shortcut::CAPTURE,
             toggle_pins: Some(Shortcut::TOGGLE_PINS),
             capture_ok: true,
+            pin_clipboard: Some(Shortcut::PIN_CLIPBOARD),
+            scan: None,
+            pin_ok: true,
+            scan_ok: true,
             toggle_ok: false,
             save_dir: "C:\\Users\\tester\\Downloads".into(),
             format: ImageFormat::Png,
@@ -339,7 +341,7 @@ pub fn settings_frames(out: &Path) {
         v.set_pane(Pane::Translate);
         if let Some(pix) = v.render(2.0) { let _ = pix.save_png(out.join(format!("20-settings-translate-llm{}.png", if dark { "-dark" } else { "" }))); }
         for finished in [false, true] {
-            if let Some(pix) = crate::ui::scroll_view::render(260.0, 460.0, 2.0, None, "1,820 px · 自动滚动中", true, finished, 0.0, dark) {
+            if let Some(pix) = crate::ui::scroll_view::render(260.0, 460.0, 2.0, None, "1,820 px · 自动滚动中", true, finished, Default::default(), dark) {
                 let _ = pix.save_png(out.join(format!("21-scroll-{}{}.png", if finished { "result" } else { "panel" }, if dark { "-dark" } else { "" })));
             }
         }

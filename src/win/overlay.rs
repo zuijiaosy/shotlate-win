@@ -32,7 +32,6 @@ use super::util::{self, lparam_point, wide};
 use super::{app, clipboard, dialogs, hud, pin, screen};
 use crate::kit::annotation::Cursor;
 use crate::kit::geom::{Point, Rect, Size};
-use crate::kit::settings;
 use crate::ui::capture::{CaptureView, Effect, Key, Mods, MouseButton, TextInput};
 use crate::ui::chrome::Theme;
 
@@ -59,6 +58,7 @@ struct Session {
     overlays: Vec<Overlay>,
     owner: Option<usize>,
     previous: HWND,
+    editing_pin: Option<HWND>,
     text_edit: Option<(usize, HWND, HFONT)>,
     ocr_edit: Option<(usize, HWND, HFONT)>,
     dark_brush: Option<HBRUSH>,
@@ -90,7 +90,7 @@ pub fn is_active() -> bool {
 
 /// Freezes every monitor and opens the overlays.
 pub fn begin() {
-    if is_active() || super::scroll::is_active() {
+    if is_active() || super::scroll::is_active() || super::gif::recording() {
         return;
     }
     let previous = unsafe { GetForegroundWindow() };
@@ -100,7 +100,7 @@ pub fn begin() {
     let theme = Theme { dark: util::is_dark_mode() };
     let models_ready = app::models_ready();
     let config = app::translation_config();
-    let api_key_present = config.engine == crate::kit::translator::TranslationEngine::Free || !config.api_key.is_empty();
+    let api_key_present = config.engine != crate::kit::translator::TranslationEngine::Llm || !config.api_key.is_empty();
     let mut overlays = Vec::new();
     // One rect per overlay, in the same order: a monitor whose grab failed gets neither.
     let mut rects: Vec<RECT> = Vec::new();
@@ -128,12 +128,40 @@ pub fn begin() {
         dialogs::warn(None, "截图失败", "没有拿到屏幕画面。");
         return;
     }
+    present(overlays, rects, previous, None);
+}
+
+pub fn edit_pin(hwnd: HWND, source: tiny_skia::Pixmap, frame: RECT) {
+    if is_active() || super::scroll::is_active() || super::gif::recording() { return; }
+    let Some(m) = screen::monitors().into_iter().max_by_key(|m| {
+        let w = (m.rect.right.min(frame.right) - m.rect.left.max(frame.left)).max(0);
+        let h = (m.rect.bottom.min(frame.bottom) - m.rect.top.max(frame.top)).max(0);
+        w as i64 * h as i64
+    }) else { return };
+    let origin = POINT { x: m.rect.left, y: m.rect.top };
+    let size = Size::new((m.rect.right - origin.x) as f32 / m.scale, (m.rect.bottom - origin.y) as f32 / m.scale);
+    let config = app::translation_config();
+    let ready = config.engine != crate::kit::translator::TranslationEngine::Llm || !config.api_key.is_empty();
+    unsafe { let _ = ShowWindow(hwnd, SW_HIDE); let _ = windows::Win32::Graphics::Dwm::DwmFlush(); }
+    let Some(canvas) = screen::grab(&m.rect) else {
+        unsafe { let _ = ShowWindow(hwnd, SW_SHOW); }
+        hud::show("无法打开贴图标注");
+        return;
+    };
+    let mut view = CaptureView::new(m.name, canvas, size, vec![], Theme { dark: util::is_dark_mode() }, app::models_ready(), ready);
+    view.start_pin_edit(source, Point::new((frame.left - origin.x) as f32 / m.scale, (frame.top - origin.y) as f32 / m.scale));
+    let overlay = Overlay { hwnd: HWND::default(), view, origin, scale: m.scale, timer: false, tracking: false };
+    present(vec![overlay], vec![m.rect], hwnd, Some(hwnd));
+}
+
+fn present(overlays: Vec<Overlay>, rects: Vec<RECT>, previous: HWND, editing_pin: Option<HWND>) {
     SESSION.with(|s| {
         *s.borrow_mut() = Some(Session {
             id: SESSION_IDS.fetch_add(1, Ordering::Relaxed),
             overlays,
             owner: None,
             previous,
+            editing_pin,
             text_edit: None,
             ocr_edit: None,
             dark_brush: None,
@@ -145,7 +173,11 @@ pub fn begin() {
         let hwnd = unsafe {
             CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, CLASS, w!("Shotlate"), WS_POPUP, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, None, None)
         };
-        let hwnd = hwnd.unwrap_or_default();
+        let Ok(hwnd) = hwnd else {
+            for created in hwnds { unsafe { let _ = DestroyWindow(created); } }
+            end(Some("无法创建截图窗口".into()));
+            return;
+        };
         // Keys go straight to the overlay, not to an IME: "1" must pick a tool even with Chinese input on.
         unsafe {
             ImmAssociateContext(hwnd, HIMC::default());
@@ -771,8 +803,8 @@ fn ocr_panel(i: usize, panel: Option<(Rect, String)>) {
 
 // MARK: Effects
 
-fn session_id() -> Option<u64> {
-    with(|s| s.id)
+fn job_id(i: usize) -> Option<(u64, u64)> {
+    with(|s| s.overlays.get(i).map(|o| (s.id, o.view.input_revision))).flatten()
 }
 
 fn apply(i: usize, effect: Effect) {
@@ -780,13 +812,14 @@ fn apply(i: usize, effect: Effect) {
     match effect {
         Effect::Close => end(None),
         Effect::Copy(img) => {
+            apply_edit(&img);
             let ok = clipboard::set_image(util::app_window(), &img);
             end(Some(if ok { "已复制到剪贴板".into() } else { "复制失败：剪贴板被其他程序占用".into() }));
         }
         Effect::Save(img, format) => {
             let dir = app::save_directory();
             match crate::kit::export::save(&img, format, &dir, app::local_time()) {
-                Ok(path) => end(Some(format!("已保存到 {}", path.display()))),
+                Ok(path) => { apply_edit(&img); end(Some(format!("已保存到 {}", path.display()))); }
                 Err(e) => view_call(i, |v| v.show_message(&format!("保存失败：{e}"))),
             }
         }
@@ -801,7 +834,7 @@ fn apply(i: usize, effect: Effect) {
             let name = crate::kit::export::default_file_name(format, app::local_time());
             match dialogs::save_as(None, &app::save_directory(), &name, format) {
                 Some(path) => match crate::kit::export::encode(&img, format).and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string())) {
-                    Ok(()) => end(Some(format!("已保存到 {}", path.display()))),
+                    Ok(()) => { apply_edit(&img); end(Some(format!("已保存到 {}", path.display()))); }
                     Err(e) => {
                         end(None);
                         dialogs::warn(None, "保存失败", &e);
@@ -821,28 +854,30 @@ fn apply(i: usize, effect: Effect) {
             }
         }
         Effect::Pin(img, rect) => {
+            if apply_edit(&img) { return end(None); }
             let Some((origin, scale)) = with(|s| s.overlays.get(i).map(|o| (o.origin, o.scale))).flatten() else { return };
             let screen = POINT { x: origin.x + (rect.x * scale).round() as i32, y: origin.y + (rect.y * scale).round() as i32 };
             end(None);
             pin::create(img, screen);
         }
-        Effect::StartScroll(rect) => {
+        Effect::StartScroll(rect) | Effect::StartGif(rect) => {
             let Some((origin, scale)) = with(|s| s.overlays.get(i).map(|o| (o.origin, o.scale))).flatten() else { return };
             let r = RECT { left: origin.x + (rect.x * scale).round() as i32, top: origin.y + (rect.y * scale).round() as i32,
                 right: origin.x + (rect.max_x() * scale).round() as i32, bottom: origin.y + (rect.max_y() * scale).round() as i32 };
             end(None);
-            super::scroll::begin(r, scale);
+            if matches!(effect, Effect::StartGif(_)) { super::gif::begin(r, scale); } else { super::scroll::begin(r, scale); }
         }
         Effect::CopyText(text) => {
             clipboard::set_text(util::app_window(), &text);
         }
         Effect::CopyOcrPanelText => {
-            if let Some(edit) = with(|s| s.ocr_edit.map(|e| e.1)).flatten() {
-                clipboard::set_text(util::app_window(), &edit_text(edit));
+            let edit = with(|s| s.ocr_edit.map(|e| e.1)).flatten();
+            if !edit.is_some_and(|e| clipboard::set_text(util::app_window(), &edit_text(e))) {
+                view_call(i, |v| v.show_message("剪贴板被占用，请重试"));
             }
         }
         Effect::Recognize(img) => {
-            let Some(id) = session_id() else { return };
+            let Some(id) = job_id(i) else { return };
             std::thread::spawn(move || {
                 let lines = util::guarded(move || {
                     let result = app::recognize(&img);
@@ -850,7 +885,7 @@ fn apply(i: usize, effect: Effect) {
                 })
                 .and_then(|r| r);
                 util::run_on_ui(move || {
-                    if session_id() == Some(id) {
+                    if job_id(i) == Some(id) {
                         view_call(i, |v| v.recognition_finished(lines));
                     }
                 });
@@ -860,13 +895,13 @@ fn apply(i: usize, effect: Effect) {
             app::offer_model_download(Some(hwnd));
         }
         Effect::Translate(items) => {
-            let Some(id) = session_id() else { return };
+            let Some(id) = job_id(i) else { return };
             let config = app::translation_config();
             std::thread::spawn(move || {
                 let result = util::guarded(|| app::translation_cache().translate(&items, &config, |missing| crate::kit::translator::translate(missing, &config)))
                     .unwrap_or_else(|e| Err(crate::kit::translator::TranslationError::BadResponse(e)));
                 util::run_on_ui(move || {
-                    if session_id() == Some(id) {
+                    if job_id(i) == Some(id) {
                         view_call(i, |v| v.translation_finished(result));
                     }
                 });
@@ -960,6 +995,12 @@ unsafe extern "system" fn escape_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRES
     unsafe { CallNextHookEx(None, code, wp, lp) }
 }
 
+fn apply_edit(img: &crate::kit::image::RgbaImage) -> bool {
+    let Some(hwnd) = with(|s| s.editing_pin).flatten() else { return false };
+    pin::replace_image(hwnd, img.clone());
+    true
+}
+
 /// Closes the session, then shows `message` in the HUD.
 pub fn end(message: Option<String>) {
     let Some(session) = SESSION.with(|s| s.try_borrow_mut().ok().and_then(|mut s| s.take())) else { return };
@@ -983,7 +1024,9 @@ pub fn end(message: Option<String>) {
             let _ = SetForegroundWindow(session.previous);
         }
     }
-    let _ = settings::get();
+    if let Some(hwnd) = session.editing_pin {
+        pin::restore_after_edit(hwnd);
+    }
     if let Some(m) = message {
         hud::show(&m);
     }

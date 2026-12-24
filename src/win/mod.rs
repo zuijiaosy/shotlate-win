@@ -16,3 +16,5 @@ pub mod settings_window;
 pub mod updater;
 pub mod util;
 pub mod scroll;
+pub mod gif;
+pub mod scan;

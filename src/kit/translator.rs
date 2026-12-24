@@ -1,5 +1,4 @@
-//! OpenAI-compatible chat translation (DeepSeek by default) and an in-memory cache (Translator.swift).
-//! All paragraphs of one screenshot go in one request so the model sees the whole context.
+//! Online translation, request batching and an engine-specific in-memory cache.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -12,13 +11,28 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "lowercase")]
 pub enum TranslationEngine {
     #[default]
+    Bilibili,
     Free,
+    Google,
+    Bing,
     Llm,
 }
 
 impl TranslationEngine {
+    pub const ALL: [Self; 5] = [Self::Bilibili, Self::Free, Self::Google, Self::Bing, Self::Llm];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bilibili => "B站 Index",
+            Self::Free => "腾讯",
+            Self::Google => "谷歌",
+            Self::Bing => "必应",
+            Self::Llm => "大模型",
+        }
+    }
+
     pub fn resolve(saved: Option<Self>, has_key: bool) -> Self {
-        saved.unwrap_or(if has_key { Self::Llm } else { Self::Free })
+        saved.unwrap_or(if has_key { Self::Llm } else { Self::Bilibili })
     }
 }
 
@@ -61,7 +75,7 @@ impl std::fmt::Display for TranslationError {
             },
             TranslationError::Network(detail) => write!(f, "连接翻译服务失败：{detail}"),
             TranslationError::BadResponse(detail) => write!(f, "翻译结果无法解析：{detail}"),
-            TranslationError::Service(detail) => write!(f, "免费翻译暂时不可用（{detail}）。可以在设置 → 翻译 中改用大模型。"),
+            TranslationError::Service(detail) => write!(f, "免费翻译暂时不可用（{detail}）。请稍后重试或在设置 → 翻译 中更换引擎。"),
         }
     }
 }
@@ -179,7 +193,7 @@ fn translate_llm(items: &[Item], config: &TranslationConfig) -> Result<HashMap<u
 pub const FREE_ENDPOINT: &str = "https://transmart.qq.com/api/imt";
 pub const BATCH_LIMIT: usize = 4000;
 
-pub fn free_batches(items: &[Item]) -> Vec<Vec<Item>> {
+fn free_batches(items: &[Item], limit: usize) -> Vec<Vec<Item>> {
     let mut batches = Vec::new();
     let mut current = Vec::new();
     let mut count = 0;
@@ -188,7 +202,7 @@ pub fn free_batches(items: &[Item]) -> Vec<Vec<Item>> {
         let mut chunk = String::new();
         let mut length = 0;
         for ch in item.text.chars() {
-            if length + ch.len_utf16() > BATCH_LIMIT {
+            if length + ch.len_utf16() > limit {
                 chunks.push(std::mem::take(&mut chunk));
                 length = 0;
             }
@@ -198,7 +212,7 @@ pub fn free_batches(items: &[Item]) -> Vec<Vec<Item>> {
         if !chunk.is_empty() || chunks.is_empty() { chunks.push(chunk); }
         for text in chunks {
             let length = text.encode_utf16().count();
-            if !current.is_empty() && count + length > BATCH_LIMIT {
+            if !current.is_empty() && count + length > limit {
                 batches.push(std::mem::take(&mut current));
                 count = 0;
             }
@@ -240,8 +254,8 @@ fn send_free(items: &[Item], config: &TranslationConfig) -> Result<Vec<String>, 
     parse_free_response(&data, items.len())
 }
 
-fn translate_free_with(items: &[Item], send: impl Fn(&[Item]) -> Result<Vec<String>, TranslationError> + Sync) -> Result<HashMap<usize, String>, TranslationError> {
-    let batches = free_batches(items);
+fn translate_free_with(items: &[Item], limit: usize, send: impl Fn(&[Item]) -> Result<Vec<String>, TranslationError> + Sync) -> Result<HashMap<usize, String>, TranslationError> {
+    let batches = free_batches(items, limit);
     let mut merged: HashMap<usize, String> = HashMap::new();
     // Bound concurrency and consume responses in request order, independent of completion order.
     for window in batches.chunks(4) {
@@ -265,7 +279,10 @@ fn translate_free_with(items: &[Item], send: impl Fn(&[Item]) -> Result<Vec<Stri
 
 pub fn translate(items: &[Item], config: &TranslationConfig) -> Result<HashMap<usize, String>, TranslationError> {
     match config.engine {
-        TranslationEngine::Free => translate_free_with(items, |batch| send_free(batch, config)),
+        TranslationEngine::Free => translate_free_with(items, BATCH_LIMIT, |batch| send_free(batch, config)),
+        TranslationEngine::Bilibili => translate_free_with(items, 2000, |batch| super::web_translation::bilibili(batch, config)),
+        TranslationEngine::Google => translate_free_with(items, 4000, |batch| super::web_translation::google(batch, config)),
+        TranslationEngine::Bing => translate_free_with(items, 2500, |batch| super::web_translation::bing(batch, config)),
         TranslationEngine::Llm => translate_llm(items, config),
     }
 }
@@ -278,7 +295,7 @@ pub struct TranslationCache {
 
 impl TranslationCache {
     fn key(text: &str, config: &TranslationConfig) -> String {
-        format!("{:?}\u{1F}{}\u{1F}{}\u{1F}{}", config.engine, if config.engine == TranslationEngine::Free { "" } else { &config.model }, config.target_language, text)
+        format!("{:?}\u{1F}{}\u{1F}{}\u{1F}{}", config.engine, if config.engine != TranslationEngine::Llm { "" } else { &config.model }, config.target_language, text)
     }
 
     /// Translates `items`, sending only the texts that are not cached yet.
@@ -376,7 +393,7 @@ mod tests {
 
     #[test]
     fn defaults_migration_and_explicit_choice() {
-        assert_eq!(TranslationEngine::resolve(None, false), TranslationEngine::Free);
+        assert_eq!(TranslationEngine::resolve(None, false), TranslationEngine::Bilibili);
         assert_eq!(TranslationEngine::resolve(None, true), TranslationEngine::Llm);
         assert_eq!(TranslationEngine::resolve(Some(TranslationEngine::Free), true), TranslationEngine::Free);
         assert_eq!(TranslationEngine::resolve(Some(TranslationEngine::Llm), false), TranslationEngine::Llm);
@@ -386,14 +403,14 @@ mod tests {
     fn free_batches_preserve_unicode_and_long_ids() {
         let text = "中😀e\u{301}".repeat(2000);
         let items = [Item { id: 7, text: "before".into() }, Item { id: 42, text: text.clone() }, Item { id: 9, text: "after".into() }];
-        let batches = free_batches(&items);
+        let batches = free_batches(&items, BATCH_LIMIT);
         assert!(batches.iter().all(|b| b.iter().map(|i| i.text.encode_utf16().count()).sum::<usize>() <= BATCH_LIMIT));
         assert_eq!(batches.iter().flatten().filter(|i| i.id == 42).map(|i| i.text.as_str()).collect::<String>(), text);
-        let result = translate_free_with(&items, |b| Ok(b.iter().map(|i| i.text.clone()).collect())).unwrap();
+        let result = translate_free_with(&items, BATCH_LIMIT, |b| Ok(b.iter().map(|i| i.text.clone()).collect())).unwrap();
         assert_eq!(result[&42], text);
         assert_eq!(result[&7], "before"); assert_eq!(result[&9], "after");
-        assert!(free_batches(&[]).is_empty());
-        assert_eq!(free_batches(&[Item { id: 0, text: "x".repeat(4000) }]).len(), 1);
+        assert!(free_batches(&[], BATCH_LIMIT).is_empty());
+        assert_eq!(free_batches(&[Item { id: 0, text: "x".repeat(4000) }], BATCH_LIMIT).len(), 1);
     }
 
     #[test]
@@ -403,9 +420,9 @@ mod tests {
         assert_eq!(parse_free_response(data, 1).unwrap(), vec!["translated"]);
         assert!(parse_free_response(data, 2).is_err());
         let items = [Item { id: 3, text: "a".repeat(4000) + &"b".repeat(2080) }];
-        let result = translate_free_with(&items, |b| Ok(b.iter().map(|i| if i.text.starts_with('a') { "first".into() } else { String::new() }).collect())).unwrap();
+        let result = translate_free_with(&items, BATCH_LIMIT, |b| Ok(b.iter().map(|i| if i.text.starts_with('a') { "first".into() } else { String::new() }).collect())).unwrap();
         assert_eq!(result[&3], "first".to_string() + &"b".repeat(2080));
-        assert!(translate_free_with(&items, |_| Err(TranslationError::Service("offline".into()))).is_err());
+        assert!(translate_free_with(&items, BATCH_LIMIT, |_| Err(TranslationError::Service("offline".into()))).is_err());
     }
 
     #[test]
